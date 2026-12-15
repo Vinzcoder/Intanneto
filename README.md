@@ -29,7 +29,7 @@
 ### Quick install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Vinzcoder/intaanetto/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Vinzcoder/Intanneto/refs/heads/main/install.sh | bash
 ```
 
 ### From a clone
