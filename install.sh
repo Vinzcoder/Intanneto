@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Intaanetto installer (Linux)
+set -euo pipefail
+
+REPO_RAW="${INTAANETTO_REPO:-https://raw.githubusercontent.com/vinz-org/intaanetto/main}"
+APP_DIR="$HOME/.local/share/intaanetto"
+BIN_DIR="$HOME/.local/bin"
+
+say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+ask() {
+  local answer=""
+  # read from the terminal so "curl ... | bash" can still ask questions
+  read -r -p "$1 (y/n) " answer </dev/tty || true
+  [[ "$answer" =~ ^[Yy] ]]
+}
+install_pkg() {
+  local sudo=""
+  if [ "$(id -u)" -ne 0 ]; then have sudo || fail "sudo is needed to install $1"; sudo="sudo"; fi
+  if   have pacman;  then $sudo pacman -S --needed --noconfirm "$1"
+  elif have apt-get; then $sudo apt-get update && $sudo apt-get install -y "$1"
+  elif have dnf;     then $sudo dnf install -y "$1"
+  elif have zypper;  then $sudo zypper --non-interactive install "$1"
+  elif have apk;     then $sudo apk add "$1"
+  else fail "No supported package manager. Please install $1 yourself."
+  fi
+}
+node_ok() { have node && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; }
+browser_found() {
+  local b
+  for b in chromium chromium-browser google-chrome-stable google-chrome brave brave-browser microsoft-edge-stable vivaldi-stable; do
+    have "$b" && return 0
+  done
+  return 1
+}
+
+[ "$(uname -s)" = "Linux" ] || fail "This installer is for Linux."
+
+# 1. Node.js
+if node_ok; then
+  say "Node.js $(node -v) found"
+else
+  say "Node.js 18 or newer was not found"
+  ask "Install Node.js now?" || fail "Node.js is required. Nothing was installed."
+  install_pkg nodejs
+  hash -r
+  node_ok || fail "The installed Node.js is missing or older than 18. Get a newer one from https://nodejs.org"
+  say "Node.js $(node -v) installed"
+fi
+
+# 2. Chromium (optional, for JavaScript and CSS)
+if browser_found; then
+  say "Chromium-based browser found"
+elif ask "Install Chromium? (needed for JavaScript, CSS, images and video)"; then
+  install_pkg chromium || say "Chromium could not be installed. Intaanetto will run in basic mode."
+else
+  say "Skipping Chromium. Intaanetto will run in basic mode."
+fi
+
+# 3. Intaanetto
+mkdir -p "$APP_DIR" "$BIN_DIR"
+here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$here/intaanetto.js" ]; then
+  cp "$here/intaanetto.js" "$APP_DIR/intaanetto.js"
+else
+  have curl || install_pkg curl
+  curl -fsSL "$REPO_RAW/intaanetto.js" -o "$APP_DIR/intaanetto.js.tmp" || fail "Download failed: $REPO_RAW/intaanetto.js"
+  mv "$APP_DIR/intaanetto.js.tmp" "$APP_DIR/intaanetto.js"
+fi
+node --check "$APP_DIR/intaanetto.js" || fail "The downloaded file is broken."
+printf '#!/bin/sh\nexec node "%s/intaanetto.js" "$@"\n' "$APP_DIR" > "$BIN_DIR/intaanetto"
+chmod +x "$BIN_DIR/intaanetto"
+
+say "Intaanetto installed successfully!"
+echo
+case ":$PATH:" in
+  *":$BIN_DIR:"*) echo "Run it with:  intaanetto" ;;
+  *)
+    echo "Add $BIN_DIR to your PATH first:"
+    echo "  fish:      fish_add_path ~/.local/bin"
+    echo "  bash/zsh:  export PATH=\"\$HOME/.local/bin:\$PATH\"   (put it in ~/.bashrc or ~/.zshrc)"
+    echo "Then run:  intaanetto" ;;
+esac
+echo "Or open a page directly:  intaanetto example.com"
+echo "Press ? for the menu, q to quit."
