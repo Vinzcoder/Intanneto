@@ -7,7 +7,7 @@
 ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝      ╚═╝    ╚═════╝
 ```
 
-**Intaanetto** a web browser that runs in your terminal. customizable (MIT License)
+**Intaanetto** a web browser that runs in your terminal. And Its customizable (MIT License)
 
 
 ![App screenshot](image/wikipadia_page.png)
