@@ -25,7 +25,7 @@
 
 - Linux
 - Node.js 18 or newer
-- Chromium or Chrome (optional, but needed for JavaScript, CSS, images and video)
+- Chromium or Chrome **(optional, but needed for JavaScript, CSS, images and video)**
 
 ## Installation
 
