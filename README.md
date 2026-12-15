@@ -9,6 +9,10 @@
 
 **Intaanetto** (インターネット) is a web browser that runs in your terminal. It is one Node.js file with no `node_modules`.
 
+## Screenshot
+
+Still work on it
+
 ## Features
 
 - Text view that follows the real page layout, with images drawn inline
