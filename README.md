@@ -11,7 +11,7 @@
 
 ## Screenshot
 
-Still work on it
+![App screenshot](image/wikipadia_page)
 
 ## Features
 
