@@ -2,7 +2,7 @@
 # Intaanetto installer (Linux)
 set -euo pipefail
 
-REPO_RAW="${INTAANETTO_REPO:-https://raw.githubusercontent.com/vinz-org/intaanetto/main}"
+REPO_RAW="${INTAANETTO_REPO:-https://raw.githubusercontent.com/Vinzcoder/Intanneto/main}"
 APP_DIR="$HOME/.local/share/intaanetto"
 BIN_DIR="$HOME/.local/bin"
 
