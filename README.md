@@ -7,11 +7,10 @@
 ╚═╝╚═╝  ╚═══╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝      ╚═╝    ╚═════╝
 ```
 
-**Intaanetto** (インターネット) is a web browser that runs in your terminal. It is one Node.js file with no `node_modules`.
+**Intaanetto** a web browser that runs in your terminal. customizable (MIT License)
 
-## Screenshot
 
-![App screenshot](image/wikipadia_page)
+![App screenshot](image/wikipadia_page.png)
 
 ## Features
 
