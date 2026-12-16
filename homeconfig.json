@@ -1,20 +1,35 @@
 {
   "logo": {
+    "text": "INTAANETTO",
+    "font": "shadow",
     "colors": [
-      "#ffffff"
+      "#303030",
+      "#484848",
+      "#787878",
+      "#a8a8a8",
+      "#c0c0c0",
+      "#c9c9c9"
     ]
   },
   "theme": {
-    "accent": "#00d7ff",
-    "border": "#767676",
-    "text": "#e6e6e6",
-    "dim": "#8a8a8a"
+    "accent": "#ffffff",
+    "border": "#c0c0c0",
+    "text": "#a8a8a8",
+    "dim": "#a8a8a8"
   },
-  "greeting": "インターネット  ·  terminal browser by vin",
+  "preset": "custom",
+  "search": {
+    "engine": "custom",
+    "custom": "https://search.tiago.zip/?q="
+  },
+  "greeting": "Welcome Back Mister",
   "searchHint": "Search the web...   (press s)",
   "adblock": true,
+  "exceptions": [],
   "show": {
-    "keys": true,
-    "stats": true
-  }
+    "keys": false,
+    "stats": true,
+    "localIndex": true
+  },
+  "shortcuts": []
 }
