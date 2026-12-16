@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Intaanetto</title>
+<style>
+  body {
+    margin: 0;
+    padding: 20px;
+    color: #d8dde2;
+    font-family: Verdana, Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    background: linear-gradient(180deg, #2b3035 0%, #121417 30%, #000 60%, #000 100%) no-repeat fixed;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+  .logo { display: block; max-width: 100%; height: auto; margin: 10px auto 6px; }
+  .tagline { text-align: center; color: #aab2b9; margin: 0 0 4px; }
+  .version { text-align: center; color: #6f777e; margin: 0 0 14px; font-size: 13px; }
+  .rule {
+    height: 2px; border: 0; margin: 26px 0;
+    background: linear-gradient(90deg, #000, #5b6167, #e8ecef, #5b6167, #000);
+  }
+  .grad {
+    background: linear-gradient(90deg, #5b6167, #e8ecef 50%, #5b6167);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  h2 { font-size: 22px; margin: 0 0 12px; }
+  a { color: #e8ecef; }
+  a:visited { color: #9aa3ab; }
+  a:hover { color: #fff; text-decoration: none; }
+  nav {
+    text-align: center;
+    padding: 8px 0;
+    border-top: 1px solid #3a4046;
+    border-bottom: 1px solid #3a4046;
+    background: linear-gradient(90deg, #000, #1c2024, #000);
+  }
+  nav a { margin: 0 8px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0 16px; }
+  th, td { border: 1px solid #3a4046; padding: 7px 9px; text-align: left; vertical-align: top; }
+  th {
+    background: linear-gradient(180deg, #2b3035, #111417);
+    color: #f1f4f6;
+  }
+  td { background: #07080a; }
+  pre {
+    background: #07080a;
+    border: 1px solid #3a4046;
+    border-left: 3px solid #8b949c;
+    padding: 12px;
+    overflow-x: auto;
+    color: #e8ecef;
+    font-size: 13px;
+  }
+  ol li { margin-bottom: 8px; }
+  code { color: #e8ecef; }
+  .foot { text-align: center; color: #6f777e; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<img id="top" class="logo" style="cursor:pointer" alt="INTAANETTO" src="data:image/png;base64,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">
+<p class="tagline"><span id="typed">Loading npm packages...</span></p>
+<p class="version">Version 1.2.2</p>
+
+<nav>
+<a href="#why">Why it wins</a> |
+<a href="#features">Features</a> |
+<a href="#compare">Compare</a> |
+<a href="#install">Install</a> |
+<a href="#keys">Keys</a>
+</nav>
+
+<div class="rule"></div>
+
+<h2 id="why" class="grad">Why it wins</h2>
+<ol>
+<li>Nothing to install but Node.js. The whole browser is one file that uses only the modules Node.js ships with. There is no node_modules folder, no package tree to audit, and no build step.</li>
+<li>JavaScript and CSS that really run. Pages load in Firefox through WebDriver BiDi, the protocol Mozilla supports. If Firefox is missing, any Chromium-based browser takes over.</li>
+<li>An ad blocker in the box. Requests to 68 ad and tracker domains are stopped before they load. Cookie banners and popups get hidden too. A site you trust can be exempted with one command.</li>
+<li>Private tabs. Press P to open a tab with its own cookies and storage. Everything in it is wiped when the tab closes.</li>
+<li>Text first, pictures on request. Pages open as clean text with numbered links. Press v for picture view, which draws the rendered page in terminals with graphics support such as Konsole, kitty, WezTerm and Ghostty.</li>
+<li>Keyboard first, mouse welcome. Type a number and Enter to follow a link, g to type a URL, ctrl+f to find text on the page, and ctrl+s for spotlight search. Mouse clicks work as well.</li>
+</ol>
+
+<div class="rule"></div>
+
+<h2 id="features" class="grad">Features</h2>
+<table>
+<tr><th>Feature</th><th>What it does</th></tr>
+<tr><td>Tabs</td><td>Open with t, close with x, reopen the last closed tab with T. Tab cycles between them.</td></tr>
+<tr><td>Session restore</td><td>Your tabs and their positions come back after a restart.</td></tr>
+<tr><td>Bookmarks and history</td><td>d saves a bookmark, B lists bookmarks, Y shows history.</td></tr>
+<tr><td>Search</td><td>Six engines: DuckDuckGo, Google, Bing, Brave, Startpage and Mojeek. You can also add your own search URL template.</td></tr>
+<tr><td>Bang shortcuts</td><td>Nine short prefixes: yt, gh, w, so, mdn, aw, dd, g and b. Type "w black hole" to search Wikipedia.</td></tr>
+<tr><td>Devtools</td><td>F12 shows the console, network requests, the DOM and the CSS.</td></tr>
+<tr><td>Sound</td><td>m plays or pauses audio and video on the page.</td></tr>
+<tr><td>Themes</td><td>Eight color themes, from the default to matrix green.</td></tr>
+<tr><td>Clearing data</td><td>:clear history, :clear bookmarks, :clear cookies or :clear all.</td></tr>
+</table>
+
+<div class="rule"></div>
+
+<h2 id="compare" class="grad">How it compares</h2>
+<p>Lynx and w3m are the usual text browsers, so they are the fair comparison.</p>
+<table>
+<tr><th>Feature</th><th>Intaanetto</th><th>lynx</th><th>w3m</th></tr>
+<tr><td>Runs JavaScript</td><td>Yes, with Firefox or Chromium</td><td>No</td><td>No</td></tr>
+<tr><td>Built-in ad blocker</td><td>Yes, 68 domains plus cosmetic cleanup</td><td>No</td><td>No</td></tr>
+<tr><td>Private tabs</td><td>Yes</td><td>No</td><td>No</td></tr>
+</table>
+<p>Without Firefox or Chromium installed, Intaanetto still browses in text mode, but JavaScript and CSS stay off.</p>
+
+<div class="rule"></div>
+
+<h2 id="install" class="grad">Install and run</h2>
+<p>Save the file as intaanetto.js, then run it in a terminal:</p>
+<pre>node intaanetto.js
+node intaanetto.js https://example.com
+node intaanetto.js rust ownership
+node intaanetto.js --private</pre>
+<p>Node.js 18 or newer is required. Firefox is found on your PATH. To use a specific build, set FIREFOX=/path/to/firefox.</p>
+<p><b>Requirements:</b> Linux (the code is written for it), Node.js 18+, Firefox recommended, and a graphics-capable terminal if you want picture view.</p>
+
+<div class="rule"></div>
+
+<h2 id="keys" class="grad">Key sheet</h2>
+<pre>g          url              t         new tab         x        close tab
+/          search           P         private tab     T        reopen closed tab
+ctrl+f     find on page     ctrl+s    spotlight       d        bookmark
+B          bookmarks        Y         history         v        picture view
+a          adblock on/off   m         play / pause    F12      devtools
+h          home             ?         menu            q        quit</pre>
+<p>Commands: :config, :adblock [on|off [host]], and :clear history|bookmarks|cookies|all</p>
+
+<div class="rule"></div>
+<p class="foot">Intaanetto 1.2.2. Best viewed in a terminal. <a href="#top">Back to top</a></p>
+
+</div>
+<script src="https://cdn.jsdelivr.net/npm/typed.js@2.0.12/lib/typed.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.js"></script>
+<script>
+  // npm packages loaded from jsDelivr: typed.js types the tagline, canvas-confetti bursts on logo click
+  (function () {
+    var el = document.getElementById('typed');
+    if (window.Typed) {
+      new Typed('#typed', {
+        strings: ['A web browser for the terminal.', 'One file, no dependencies, real JavaScript.'],
+        typeSpeed: 40, backSpeed: 20, backDelay: 1500, loop: true
+      });
+    } else {
+      el.textContent = 'A web browser for the terminal. One file, no dependencies, real JavaScript.';
+    }
+    var logo = document.getElementById('top');
+    if (window.confetti) {
+      logo.addEventListener('click', function () {
+        confetti({ particleCount: 120, spread: 70, origin: { y: 0.3 } });
+      });
+    }
+  })();
+</script>
+</body>
+</html>
