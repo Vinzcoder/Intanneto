@@ -1,0 +1,20 @@
+{
+  "logo": {
+    "colors": [
+      "#ffffff"
+    ]
+  },
+  "theme": {
+    "accent": "#00d7ff",
+    "border": "#767676",
+    "text": "#e6e6e6",
+    "dim": "#8a8a8a"
+  },
+  "greeting": "インターネット  ·  terminal browser by vin",
+  "searchHint": "Search the web...   (press s)",
+  "adblock": true,
+  "show": {
+    "keys": true,
+    "stats": true
+  }
+}
