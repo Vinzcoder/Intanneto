@@ -37,9 +37,11 @@ install_pkg() {
   fi
 }
 node_ok() { have node && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; }
-browser_found() {
+# same names intaanetto.js looks for
+firefox_found() {
   local b
-  for b in chromium chromium-browser google-chrome-stable google-chrome brave brave-browser microsoft-edge-stable vivaldi-stable; do
+  [ -n "${FIREFOX:-}" ] && [ -e "$FIREFOX" ] && return 0
+  for b in firefox firefox-esr librewolf waterfox waterfox-bin zen-browser zen-alpha floorp; do
     have "$b" && return 0
   done
   return 1
@@ -62,14 +64,15 @@ else
   say "Node.js $(node -v) installed"
 fi
 
-# 2. Chromium (optional, for JavaScript and CSS)
-if browser_found; then
-  say "Chromium-based browser found"
-elif ask "Install Chromium? (needed for JavaScript, CSS, images and video)"; then
-  # subshell: a failed optional install must not stop the installer
-  ( install_pkg chromium ) || say "Chromium could not be installed. Intaanetto will run in basic mode."
+# 2. Firefox (optional, for JavaScript and CSS)
+if firefox_found; then
+  say "Firefox-based browser found"
+elif ask "Install Firefox? (needed for JavaScript, CSS, images and video)"; then
+  # subshells: a failed optional install must not stop the installer (Debian calls it firefox-esr)
+  ( install_pkg firefox ) || ( install_pkg firefox-esr ) || say "Firefox could not be installed."
+  hash -r
 else
-  say "Skipping Chromium. Intaanetto will run in basic mode."
+  say "Skipping Firefox. Without it, Intaanetto uses Chromium if installed, otherwise basic mode."
 fi
 
 # 3. Intaanetto
