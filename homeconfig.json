@@ -22,7 +22,7 @@
     "engine": "custom",
     "custom": "https://search.tiago.zip/?q="
   },
-  "greeting": "Goodbye Tracker . Welcome To Calmer Side Of Internet",
+  "greeting": "No Tracker . Just Calmer Side Of Internet",
   "searchHint": "Search the web...   (S)",
   "adblock": true,
   "exceptions": [],
