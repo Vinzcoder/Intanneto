@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # Intaanetto installer (Linux)
+
+# restart under bash if started with "sh"
+if [ -z "${BASH_VERSION:-}" ]; then
+  [ -f "$0" ] && exec bash "$0" "$@"
+  echo "Error: run this with bash:  curl -fsSL <url> | bash" >&2; exit 1
+fi
 set -euo pipefail
+# empty when piped from curl
+SELF="${BASH_SOURCE[0]:-}"
 
 REPO_RAW="${INTAANETTO_REPO:-https://raw.githubusercontent.com/Vinzcoder/Intanneto/main}"
 APP_DIR="$HOME/.local/share/intaanetto"
@@ -12,6 +20,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 ask() {
   local answer=""
   # read from the terminal so "curl ... | bash" can still ask questions
+  # no terminal (CI, Docker build) counts as "no"
+  { : </dev/tty; } 2>/dev/null || return 1
   read -r -p "$1 (y/n) " answer </dev/tty || true
   [[ "$answer" =~ ^[Yy] ]]
 }
@@ -35,6 +45,9 @@ browser_found() {
   return 1
 }
 
+# everything runs inside main, so a half-downloaded script does nothing
+main() {
+
 [ "$(uname -s)" = "Linux" ] || fail "This installer is for Linux."
 
 # 1. Node.js
@@ -53,15 +66,17 @@ fi
 if browser_found; then
   say "Chromium-based browser found"
 elif ask "Install Chromium? (needed for JavaScript, CSS, images and video)"; then
-  install_pkg chromium || say "Chromium could not be installed. Intaanetto will run in basic mode."
+  # subshell: a failed optional install must not stop the installer
+  ( install_pkg chromium ) || say "Chromium could not be installed. Intaanetto will run in basic mode."
 else
   say "Skipping Chromium. Intaanetto will run in basic mode."
 fi
 
 # 3. Intaanetto
 mkdir -p "$APP_DIR" "$BIN_DIR"
-here="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
-if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "$here/intaanetto.js" ]; then
+here=""
+if [ -f "$SELF" ]; then here="$(cd "$(dirname "$SELF")" && pwd)"; fi
+if [ -n "$here" ] && [ -f "$here/intaanetto.js" ]; then
   cp "$here/intaanetto.js" "$APP_DIR/intaanetto.js"
 else
   have curl || install_pkg curl
@@ -84,3 +99,6 @@ case ":$PATH:" in
 esac
 echo "Or open a page directly:  intaanetto example.com"
 echo "Press ? for the menu, q to quit."
+}
+
+main "$@"
