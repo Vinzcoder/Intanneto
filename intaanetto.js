@@ -6,31 +6,48 @@ const path = require('path');
 const os = require('os');
 const readline = require('readline');
 
-// ---------------- headless Chromium (JavaScript + CSS) ----------------
+// ---------------- web engine: Firefox (WebDriver BiDi), Chromium fallback ----------------
 const chrome = (() => {
-  // Drives a system Chromium over --remote-debugging-pipe. Built-in modules only.
+  // Firefox is the default engine: it is driven over WebDriver BiDi (the protocol
+  // Mozilla actually supports) through a minimal built-in WebSocket client.
+  // If Firefox is missing, any Chromium-based browser still works over the
+  // DevTools pipe, exactly like before.
   const fs = require('fs');
   const path = require('path');
   const os = require('os');
+  const net = require('net');
+  const crypto = require('crypto');
   const { spawn } = require('child_process');
 
+  function findFF() {
+    const names = ['firefox', 'firefox-esr', 'librewolf', 'waterfox', 'waterfox-bin', 'zen-browser', 'zen-alpha', 'floorp'];
+    const dirs = (process.env.PATH || '').split(path.delimiter);
+    return [process.env.FIREFOX, ...names.flatMap(n => dirs.map(d => path.join(d, n)))].find(f => f && fs.existsSync(f));
+  }
   // Linux: look for a Chromium-based browser in PATH (or set CHROME=/path/to/browser)
-  function find() {
+  function findCR() {
     const names = ['chromium', 'chromium-browser', 'google-chrome-stable', 'google-chrome',
     'brave', 'brave-browser', 'microsoft-edge-stable', 'vivaldi-stable'];
     const dirs = (process.env.PATH || '').split(path.delimiter);
     return [process.env.CHROME, ...names.flatMap(n => dirs.map(d => path.join(d, n)))]
     .find(f => f && fs.existsSync(f));
   }
-  const bin = find();
+  const ffBin = findFF(), crBin = findCR();
+  // INTAA_BIDI (ws://host:port/session) connects to a Firefox elsewhere and
+  // forces the firefox engine even without a local binary
+  const ENGINE = (ffBin || process.env.INTAA_BIDI) ? 'firefox' : crBin ? 'chromium' : null;
   const styles = [];          // global table of ANSI style codes
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   let proc = null, seq = 0, gen = 0, adHits = 0, dlHook = null;
   const pending = new Map();
+  const logs = [], netLog = [];   // devtools feeds: console entries + requests
+  const pushLog = e => { logs.push(e); if (logs.length > 300) logs.shift(); };
+  const pushNet = e => { netLog.push(e); if (netLog.length > 250) netLog.shift(); };
 
-  function start() {
+  /* ----- chromium transport (fallback engine): remote-debugging-pipe ----- */
+  function startCR() {
     if (proc) return;
-    const child = spawn(bin, ['--headless=new', '--remote-debugging-pipe', '--no-first-run', '--autoplay-policy=no-user-gesture-required',
+    const child = spawn(crBin, ['--headless=new', '--remote-debugging-pipe', '--no-first-run', '--autoplay-policy=no-user-gesture-required',
                         '--disable-gpu', '--window-size=1100,900', `--user-data-dir=${path.join(os.homedir(), '.intaanetto', 'chrome')}`],
                         { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
     proc = child;
@@ -62,7 +79,7 @@ const chrome = (() => {
       }
     });
   }
-  function send(method, params = {}, sessionId) {
+  function cdpSend(method, params = {}, sessionId) {
     return new Promise((resolve, reject) => {
       if (!proc) return reject(new Error('Chromium is not running'));
       const id = ++seq;
@@ -75,8 +92,342 @@ const chrome = (() => {
     });
   }
 
+  /* ----- firefox transport (default engine): WebDriver BiDi over WebSocket ----- */
+  let ws = null, wsSend = null, wsClose = null, lastCtx = null;
+  let interceptOn = false, interceptId = null;
+  function wsFrame(opcode, payload) {           // client frames are always masked
+    const mask = crypto.randomBytes(4), len = payload.length;
+    let head;
+    if (len < 126) head = Buffer.from([0x80 | opcode, 0x80 | len]);
+    else if (len < 65536) { head = Buffer.alloc(4); head[0] = 0x80 | opcode; head[1] = 0x80 | 126; head.writeUInt16BE(len, 2); }
+    else { head = Buffer.alloc(10); head[0] = 0x80 | opcode; head[1] = 0x80 | 127; head.writeUInt32BE(0, 2); head.writeUInt32BE(len, 6); }
+    const body = Buffer.from(payload);
+    for (let i = 0; i < body.length; i++) body[i] ^= mask[i & 3];
+    return Buffer.concat([head, mask, body]);
+  }
+  function bidiMsg(m) {
+    if (m.method === 'browsingContext.userPromptOpened')          // auto-dismiss alerts
+      cmd('browsingContext.handleUserPrompt', { context: m.params?.context, accept: false }).catch(() => {});
+    else if (m.method === 'browsingContext.downloadWillBegin' && dlHook)
+      dlHook('begin', m.params?.suggestedFilename || 'download', 0, 0);
+    else if (m.method === 'browsingContext.downloadEnd' && dlHook)
+      dlHook(m.params?.status === 'canceled' ? 'canceled' : 'completed', '', 0, 0);
+    else if (m.method === 'log.entryAdded')
+      pushLog({ level: m.params?.level || 'log', text: m.params?.text || (m.params?.args || []).map(a => a?.value ?? '').join(' ') || 'console' });
+    else if (m.method === 'network.beforeRequestSent') {
+      const r = m.params?.request || {};
+      pushNet({ id: r.request, method: r.method || 'GET', url: r.url || '', status: '', mime: '', sz: 0, ms: 0 });
+      blockAd(m.params);
+    } else if (m.method === 'network.responseCompleted') {
+      const r = m.params?.request || {}, s = m.params?.response || {};
+      const e = [...netLog].reverse().find(x => x.id === r.request);
+      const ms = s.headers && s.headers['x-it-ms'];
+      if (e) { e.status = s.status ?? e.status; e.mime = s.mimeType || e.mime; e.sz = s.bodySize > 0 ? s.bodySize : e.sz; if (ms) e.ms = ms; }
+      else pushNet({ id: r.request, method: r.method || 'GET', url: s.url || r.url || '', status: s.status ?? '', mime: s.mimeType || '', sz: s.bodySize > 0 ? s.bodySize : 0, ms: ms || 0 });
+    }
+  }
+  // block ad/tracker hosts through the BiDi network interceptor
+  const exemptContext = ctx => {
+    try { const t = tabs.find(x => x.cdp && x.cdp.sid === ctx); return t ? siteExempt(t.hist[t.pos]?.url) : false; } catch { return false; }
+  };
+  function blockAd(p) {
+    const u = p?.request?.url || '';
+    if (!cfg.adblock || interceptOn === false || !u) return;
+    if (!isAdHost(u) || exemptContext(p.context)) return;
+    cmd('network.failRequest', { request: p.request.request }).then(() => { adHits++; }).catch(() => {});
+  }
+  async function setIntercept() {
+    try {
+      if (cfg.adblock && !interceptOn) {
+        const r = await cmd('network.addIntercept', { phases: ['beforeRequest'], urlPatterns: adPatterns() }).catch(() => null);
+        if (r && r.intercept) { interceptId = r.intercept; interceptOn = true; }
+      } else if (!cfg.adblock && interceptOn) {
+        await cmd('network.removeIntercept', { intercept: interceptId }).catch(() => {});
+        interceptOn = false;
+      }
+    } catch { interceptOn = false; }
+  }
+  function cmd(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      if (!ws) return reject(new Error('Firefox is not running'));
+      const id = ++seq;
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error('Page timed out')); }, 20000);
+      pending.set(id, {
+        resolve: v => { clearTimeout(timer); resolve(v); },
+                  reject: e => { clearTimeout(timer); reject(e); },
+      });
+      wsSend(wsFrame(1, Buffer.from(JSON.stringify({ id, method, params }))));
+    });
+  }
+  function waitPort(port, ms) {
+    const t0 = Date.now();
+    return new Promise((resolve, reject) => {
+      const tryOnce = () => {
+        const s = net.connect(port, '127.0.0.1');
+        s.once('connect', () => { s.destroy(); resolve(); });
+        s.once('error', () => { s.destroy(); if (Date.now() - t0 > ms) reject(new Error('Firefox remote agent did not start')); else setTimeout(tryOnce, 250); });
+      };
+      tryOnce();
+    });
+  }
+  async function startFF() {
+    if (proc) return;
+    const dir = path.join(os.homedir(), '.intaanetto', 'firefox');
+    fs.mkdirSync(dir, { recursive: true });
+    const dl = path.join(os.homedir(), 'Downloads');
+    fs.mkdirSync(dl, { recursive: true });
+    const q = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    fs.writeFileSync(path.join(dir, 'user.js'), [
+      'user_pref("browser.download.dir", "' + q(dl) + '");',
+                     'user_pref("browser.download.folderList", 2);',
+                     'user_pref("browser.download.useDownloadDir", true);',
+                     'user_pref("browser.download.always_ask_before_saving_new_downloads", false);',
+                     'user_pref("browser.download.alwaysAsk", false);',
+                     'user_pref("media.autoplay.default", 0);',
+                     'user_pref("media.autoplay.blocking_policy", 0);',
+                     'user_pref("browser.shell.checkDefaultBrowser", false);',
+                     'user_pref("browser.startup.homepage_override.mstone", "ignore");',
+                     'user_pref("browser.sessionstore.resume_from_crash", false);',
+                     'user_pref("signon.rememberSignons", false);',
+                     'user_pref("datareporting.policy.dataSubmissionEnabled", false);',
+                     'user_pref("toolkit.telemetry.enabled", false);',
+                     'user_pref("dom.webnotifications.enabled", false);',
+                     'user_pref("dom.push.enabled", false);',
+                     'user_pref("app.update.auto", false);',
+                     'user_pref("permissions.default.image", 1);',
+    ].join('\n') + '\n');
+    let port = 9222 + (process.pid % 500), wpath = '/session';
+    let child = null;
+    const EP = process.env.INTAA_BIDI;   // e.g. a remote firefox: ws://host:9222/session
+    if (!EP) {
+      child = spawn(ffBin, ['--headless', '--no-remote', '--new-instance', '-profile', dir,
+                    '--remote-debugging-port', String(port)],
+                    { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, MOZ_HEADLESS: '1' } });
+      proc = child;
+      child.stderr.on('data', d => {
+        const m = String(d).match(/listening on (ws:\/\/[^ \r\n]+)/);
+        // Firefox prints the BiDi URL WITHOUT a path (ws://127.0.0.1:PORT) —
+        // keep the /session default in that case
+        if (m) { try { const u = new URL(m[1]); if (+u.port) port = +u.port; if (u.pathname && u.pathname !== '/') wpath = u.pathname; } catch {} }
+      });
+    } else {
+      proc = { kill() {} };   // external endpoint: nothing to spawn
+      try { const u = new URL(EP); port = +u.port || 9222; wpath = u.pathname || '/session'; } catch { throw new Error('Bad INTAA_BIDI endpoint'); }
+    }
+    const dead = () => {
+      if (proc === child || (EP && proc)) proc = null;
+      ws = null;
+      for (const p of pending.values()) p.reject(new Error('Firefox stopped (is another Intaanetto open?)'));
+      pending.clear();
+    };
+    if (child) child.on('exit', dead).on('error', dead);
+    await waitPort(port, 30000);
+    // RFC 6455 handshake + minimal frame handling, built-in modules only
+    await new Promise((resolve, reject) => {
+      const key = crypto.randomBytes(16).toString('base64');
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write(`GET ${wpath} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+      });
+      let buf = Buffer.alloc(0), frag = '', hand = '', upgraded = false;
+      const dispatch = text => {
+        let m;
+        try { m = JSON.parse(text); } catch { return; }
+        if (m && m.id !== undefined && (m.type === 'success' || m.type === 'error' || m.error || m.result)) {
+          const p = pending.get(m.id);
+          if (!p) return;
+          pending.delete(m.id);
+          m.type === 'error' ? p.reject(new Error(m.message || m.error || 'command failed')) : p.resolve(m.result);
+          return;
+        }
+        if (m && m.type === 'event') bidiMsg(m);
+      };
+        const eat = () => {
+          for (;;) {
+            if (buf.length < 2) return;
+            const op = buf[0] & 15, fin = buf[0] & 0x80, masked = buf[1] & 0x80;
+            let len = buf[1] & 127, off = 2;
+            if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+            else if (len === 127) { if (buf.length < 10) return; len = buf.readUInt32BE(6); off = 10; }
+            let maskKey = null;
+            if (masked) { if (buf.length < off + 4) return; maskKey = buf.subarray(off, off + 4); off += 4; }
+            if (buf.length < off + len) return;
+            let data = buf.subarray(off, off + len);
+            buf = buf.subarray(off + len);
+            if (maskKey) { data = Buffer.from(data); for (let i = 0; i < data.length; i++) data[i] ^= maskKey[i & 3]; }
+            if (op === 9) { wsSend(wsFrame(10, data)); continue; }        // ping -> pong
+            if (op === 8) { try { sock.end(); } catch {} dead(); return; }
+            if (op === 1 || op === 2 || op === 0) {
+              const text = data.toString('utf8');
+              if ((op === 1 || op === 2) && fin) { dispatch(text); continue; }
+              frag += text;                                             // continuation frame
+              if (fin) { dispatch(frag); frag = ''; }
+              continue;
+            }
+          }
+        };
+        const onData = d => {
+          if (upgraded) return;
+          buf = Buffer.concat([buf, d]);
+          hand += d.toString('latin1');
+          const i = hand.indexOf('\r\n\r\n');
+          if (i < 0) { buf = Buffer.alloc(0); return; }                 // wait for the full 101 header
+          if (!/^HTTP\/1\.[01] 101/.test(hand)) { sock.destroy(); return reject(new Error('Firefox BiDi handshake failed')); }
+          buf = Buffer.from(hand.slice(i + 4), 'latin1');               // any frame bytes after the header
+          hand = '';
+          upgraded = true;
+          ws = sock;
+          wsSend = s => sock.write(s);
+          wsClose = () => { try { wsFrame(8, Buffer.alloc(0)); sock.end(); } catch {} };
+          sock.removeListener('data', onData);
+          sock.on('data', dd => { buf = Buffer.concat([buf, dd]); eat(); });
+          if (buf.length) eat();
+          resolve();
+        };
+        sock.on('data', onData);
+        sock.on('close', () => { if (upgraded) { ws = null; if (proc) dead(); } else reject(new Error('Firefox BiDi connection closed')); });
+        sock.on('error', e => { if (!upgraded) reject(e); else { ws = null; if (proc) dead(); } });
+    });
+    await cmd('session.new', { capabilities: { alwaysMatch: { acceptInsecureCerts: true } } }).catch(() => {});
+    for (const ev of ['browsingContext.userPromptOpened', 'browsingContext.downloadWillBegin', 'browsingContext.downloadEnd',
+      'network.beforeRequestSent', 'network.responseCompleted', 'log.entryAdded'])
+      await cmd('session.subscribe', { events: [ev] }).catch(() => {});
+    await setIntercept();
+  }
+
+  /* ----- shared front: send() dispatches to the active engine ----- */
+  async function start() {
+    if (proc) return;
+    if (ENGINE === 'firefox') return startFF();
+    if (ENGINE === 'chromium') return startCR();
+    throw new Error('No browser engine found');
+  }
+  function send(method, params = {}, sessionId) {
+    return ENGINE === 'firefox' ? bidi(method, params, sessionId) : cdpSend(method, params, sessionId);
+  }
+
+  // CDP-style call -> WebDriver BiDi command (Firefox)
+  async function bidi(method, p = {}, sid) {
+    sid = sid || lastCtx;
+    switch (method) {
+      case 'Page.navigate': return nav(p.url, sid);
+      case 'Runtime.evaluate': return { result: { value: await evalValue(p, sid) } };
+      case 'Page.captureScreenshot': return shot2(p, sid);
+      case 'Page.bringToFront': return cmd('browsingContext.activate', { context: sid }).catch(() => ({}));
+      case 'Emulation.setDeviceMetricsOverride':
+        return cmd('browsingContext.setViewport', { context: sid,
+          viewport: { width: Math.max(1, Math.round(p.width || 800)), height: Math.max(1, Math.round(p.height || 600)) },
+                   ...(p.deviceScaleFactor ? { devicePixelRatio: p.deviceScaleFactor } : {}) }).catch(() => ({}));
+      case 'Emulation.setEmulatedVisionDeficiency': return monoSet(p.type !== 'none', sid);
+      case 'Input.insertText': return cmd('input.insertText', { context: sid, text: String(p.text ?? '') }).catch(() => ({}));
+      case 'Input.dispatchKeyEvent': return keysBidi(p, sid);
+      case 'Input.dispatchMouseEvent': return mouseBidi(p, sid);
+      case 'Network.enable': case 'Network.setUserAgentOverride': case 'Network.setBlockedURLs':
+      case 'Browser.setDownloadBehavior': case 'Page.enable': return {};
+      case 'Network.clearBrowserCookies': return cmd('storage.deleteCookies', { filter: {} }).catch(() => ({}));
+      case 'Network.clearBrowserCache': return evalNow(sid, `(async () => { try { const ks = await caches.keys(); await Promise.all(ks.map(k => caches.delete(k))); } catch (e) {} })()`).then(() => ({})).catch(() => ({}));
+      case 'Page.addScriptToEvaluateOnNewDocument': {
+        const src = String(p.source || '');
+        try { const r = await cmd('script.addPreloadScript', { functionSource: `() => { ${src} }`, contexts: [sid] });
+        return { identifier: r.script }; }
+        catch { const r = await cmd('script.addPreloadScript', { functionSource: `() => { ${src} }` }).catch(() => ({}));
+        return { identifier: r?.script }; }
+      }
+      case 'Page.removeScriptToEvaluateOnNewDocument': return cmd('script.removePreloadScript', { script: p.identifier }).catch(() => ({}));
+      case 'Browser.getVersion': return { userAgent: await evalNow(sid, 'navigator.userAgent').catch(() => 'Firefox') };
+      case 'Target.createBrowserContext': { const r = await cmd('browser.createUserContext', {}).catch(() => null); return r ? { browserContextId: r.userContext } : {}; }
+      case 'Target.disposeBrowserContext': return cmd('browser.removeUserContext', { userContext: p.browserContextId }).catch(() => ({}));
+      case 'Target.createTarget': { const r = await cmd('browsingContext.create', { type: 'tab', url: p.url || 'about:blank',
+        ...(p.browserContextId ? { userContext: p.browserContextId } : {}) });
+      lastCtx = r.context; return { targetId: r.context }; }
+      case 'Target.attachToTarget': return { sessionId: p.targetId };   // BiDi tabs are stable: context id doubles as session id
+      case 'Target.closeTarget': return cmd('browsingContext.close', { context: p.targetId }).catch(() => ({}));
+      default: return {};
+    }
+  }
+  async function nav(url, sid) {
+    try { return await cmd('browsingContext.navigate', { context: sid, url, wait: 'interactive' }); }
+    catch (e) { throw new Error(/timed out/i.test(e.message) ? 'Page timed out' : e.message); }
+  }
+  async function evalValue(p, sid) {
+    const src = String(p.expression ?? '');
+    const expr = `(async () => { const v = await eval(${JSON.stringify(src)}); return JSON.stringify(v === undefined ? null : v); })()`;
+    let r;
+    try { r = await cmd('script.evaluate', { expression: expr, target: { context: sid }, awaitPromise: true }); }
+    catch (e) { throw new Error(/timed out/i.test(e.message) ? 'Page timed out' : 'Page script error'); }
+    const v = r && r.result;
+    if (!v || v.type === 'undefined' || v.type === 'null') return null;
+    if (v.type !== 'string') return v.value;
+    try { return JSON.parse(v.value); } catch { return v.value; }
+  }
+  const evalNow = (sid, src) => evalValue({ expression: src }, sid);
+  async function monoSet(on, sid) {
+    return cmd('script.evaluate', { expression: `(async () => { window.__itMono = ${on ? 'true' : 'false'};
+    const d = document.documentElement; if (d) d.style.filter = ${on ? "'grayscale(1)'" : "''"}; })()`,
+               target: { context: sid }, awaitPromise: true }).catch(() => ({}));
+  }
+  async function keysBidi(p, sid) {
+    if (p.type !== 'keyDown' && p.type !== 'keyUp' && p.type !== 'char') return {};
+    const BKEY = { Enter: '\uE007', Backspace: '\uE003', Tab: '\uE004', Delete: '\uE017', Escape: '\uE00C',
+      ArrowLeft: '\uE012', ArrowUp: '\uE013', ArrowRight: '\uE014', ArrowDown: '\uE015' };
+      const val = BKEY[p.key] || (p.text && [...p.text].length === 1 ? p.text : p.key && [...p.key].length === 1 ? p.key : null);
+      if (!val) return {};
+      return cmd('input.performActions', { context: sid, actions: [{ type: 'key', id: 'k',
+        actions: [{ type: p.type === 'keyUp' ? 'keyUp' : 'keyDown', value: val }] }] }).catch(() => ({}));
+  }
+  async function mouseBidi(p, sid) {
+    if (p.type === 'mouseWheel') {   // BiDi has no wheel event here: scroll the page directly
+      return evalNow(sid, `window.scrollBy(${Math.round(p.deltaX || 0)}, ${Math.round(p.deltaY || 0)})`).then(() => ({})).catch(() => ({}));
+    }
+    if (p.type !== 'mousePressed' && p.type !== 'mouseReleased') return {};
+    const b = Math.max(0, ['left', 'middle', 'right'].indexOf(p.button || 'left'));
+    const acts = [{ type: 'pointerMove', x: Math.round(p.x || 0), y: Math.round(p.y || 0), origin: 'viewport' },
+                { type: p.type === 'mousePressed' ? 'pointerDown' : 'pointerUp', button: b }];
+                return cmd('input.performActions', { context: sid, actions: [{ type: 'pointer', id: 'm',
+                  parameters: { pointerType: 'mouse' }, actions: acts }] }).catch(() => ({}));
+  }
+  async function shot2(p, sid) {
+    if (!p.clip) return cmd('browsingContext.captureScreenshot', { context: sid }).catch(() => ({}));
+    const c = p.clip;
+    // never trust the evaluated values: a missing field used to poison the clip
+    // with NaN and silently skip the capture, which crashed the decoder later
+    const num = v => (Number.isFinite(+v) ? +v : 0);
+    const off0 = (await evalNow(sid, '({x: scrollX, y: scrollY})').catch(() => null)) || {};
+    const s0 = { x: Math.round(num(off0.x)), y: Math.round(num(off0.y)) };
+    const vp0 = (await evalNow(sid, '({w: innerWidth, h: innerHeight})').catch(() => null)) || {};
+    const vw = num(vp0.w) || 1280, vh = num(vp0.h) || 720;
+    // regions wider/taller than the viewport are centered instead of top-aligned
+    const sx = c.width > vw ? c.x + c.width / 2 - vw / 2 : c.x - 4;
+    const sy = c.height > vh ? c.y + c.height / 2 - vh / 2 : c.y - 4;
+    await evalNow(sid, `(async () => { window.scrollTo(Math.max(0, ${Math.round(sx)}), Math.max(0, ${Math.round(sy)}));
+    await new Promise(r => setTimeout(r, 40)); })()`).catch(() => {});
+    const off1 = (await evalNow(sid, '({x: scrollX, y: scrollY})').catch(() => null)) || {};
+    const s1 = { x: Math.round(num(off1.x)), y: Math.round(num(off1.y)) };
+    let x = Math.round(num(c.x) - s1.x), y = Math.round(num(c.y) - s1.y);
+    let w = Math.max(1, Math.round(num(c.width))), h = Math.max(1, Math.round(num(c.height)));
+    // clamp hard to the viewport: Firefox rejects clips that run past the edge
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    w = Math.min(w, vw - x); h = Math.min(h, vh - y);
+    let r = null;
+    if (w > 1 && h > 1) {
+      const base = { context: sid, clip: { type: 'viewport', x, y, width: w, height: h } };
+      // try with the caller's zoom first; some Firefox builds reject `scale`
+      r = await cmd('browsingContext.captureScreenshot', { ...base, scale: c.scale || 1 }).catch(() => null);
+      if (!r || !r.data) r = await cmd('browsingContext.captureScreenshot', base).catch(() => null);
+    }
+    if (!r || !r.data) {
+      // last resort while still scrolled into place: one full viewport capture,
+      // cropped to the clip rectangle in JS by the caller — correct output, and
+      // never the squeezed whole-page "image" of the old fallback
+      const full = await cmd('browsingContext.captureScreenshot', { context: sid }).catch(() => null);
+      if (full && full.data) r = { data: full.data, crop: { x: Math.max(0, x), y: Math.max(0, y), width: Math.max(1, w), height: Math.max(1, h) } };
+    }
+    await evalNow(sid, `window.scrollTo(${s0.x}, ${s0.y})`).catch(() => {});
+    return r && r.data ? r : {};
+  }
+
   async function session(t) {
-    start();
+    await start();
     if (t.cdp?.proc === proc) return t.cdp.sid;
     // private tabs get their own browser context: separate cookies, wiped on close
     const ctx = t.priv ? (await send('Target.createBrowserContext', { disposeOnDetach: true })).browserContextId : undefined;
@@ -102,6 +453,11 @@ const chrome = (() => {
     const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, t.cdp.sid);
     if (r.exceptionDetails) throw new Error('Page script error');
     return r.result.value;
+  }
+  // evaluate on a tab, creating the engine session on demand (used by devtools)
+  async function evalJS(t, expression) {
+    if (!t.cdp || t.cdp.proc !== proc) await session(t);
+    return js(t, expression);
   }
   // wait until loaded and the DOM stops growing
   async function settle(t) {
@@ -175,7 +531,7 @@ const chrome = (() => {
     };
     const walk = el => {
       const s = getComputedStyle(el), tag = el.tagName.toUpperCase(), r = el.getBoundingClientRect(), n = el.getAttribute('data-n');
-      if (tag === 'AUDIO') return add(r.left, frags.length ? frags[frags.length - 1].y - scrollY + ch : ch, `♪ ${items[n - 1]?.label || 'audio'} (${n})`);
+      if (tag === 'AUDIO') return add(r.left, frags.length ? frags[frags.length - 1].y - scrollY + ch : ch, `\u266A ${items[n - 1]?.label || 'audio'} (${n})`);
       if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SVG)$/.test(tag) || s.display === 'none' || s.opacity === '0') return;
       if (s.position === 'absolute' && s.clip !== 'auto') return;
       const shown = s.visibility !== 'hidden';
@@ -189,13 +545,13 @@ const chrome = (() => {
           return;
         }
         const w = Math.max(12, Math.min(cols, Math.round(r.width / cw))), h = Math.min(30, Math.round(r.height / ch));
-        const name = `${tag === 'VIDEO' ? '▶ video' : tag === 'IMG' ? 'image' : tag.toLowerCase()} (${n}) ${label(el)}`.slice(0, w - 2);
+        const name = `${tag === 'VIDEO' ? '\u25B6 video' : tag === 'IMG' ? 'image' : tag.toLowerCase()} (${n}) ${label(el)}`.slice(0, w - 2);
         if (h < 3) return add(r.left, r.top + ch / 2, `[${name}]`);
         for (let i = 0; i < h; i++) {
           const mid = i === (h >> 1) ? name : '';
           const pad = Math.floor((w - 2 - mid.length) / 2);
-          add(r.left, r.top + (i + 0.5) * ch, i === 0 ? '┌' + '─'.repeat(w - 2) + '┐' : i === h - 1 ? '└' + '─'.repeat(w - 2) + '┘'
-          : '│' + ' '.repeat(pad) + mid + ' '.repeat(w - 2 - pad - mid.length) + '│');
+          add(r.left, r.top + (i + 0.5) * ch, i === 0 ? '\u250C' + '\u2500'.repeat(w - 2) + '\u2510' : i === h - 1 ? '\u2514' + '\u2500'.repeat(w - 2) + '\u2518'
+          : '\u2502' + ' '.repeat(pad) + mid + ' '.repeat(w - 2 - pad - mid.length) + '\u2502');
         }
         return;
       }
@@ -208,14 +564,14 @@ const chrome = (() => {
         const room = Math.max(6, Math.round(r.width / cw) - 2 - n.length - 2);
         return add(r.left, y, `[${value.slice(0, room).padEnd(room, '_')}](${n})`);
       }
-      if (tag === 'HR') return add(r.left, r.top, '─'.repeat(Math.max(1, Math.round(r.width / cw))));
+      if (tag === 'HR') return add(r.left, r.top, '\u2500'.repeat(Math.max(1, Math.round(r.width / cw))));
       const start = frags.length;
       const kids = el.shadowRoot ? el.shadowRoot.childNodes : tag === 'SLOT' && el.assignedNodes().length ? el.assignedNodes() : el.childNodes;
       for (const k of kids) {
         if (k.nodeType === 1) walk(k);
         else if (k.nodeType === 3 && shown) text(k, s.textTransform === 'uppercase');
       }
-      if (tag === 'LI' && s.listStyleType !== 'none' && frags.length > start) add(frags[start].x - scrollX - cw * 2, frags[start].y - scrollY, '•');
+      if (tag === 'LI' && s.listStyleType !== 'none' && frags.length > start) add(frags[start].x - scrollX - cw * 2, frags[start].y - scrollY, '\u2022');
       if (!n || !shown) return;
       if (frags.length === start) add(r.left, r.top + r.height / 2, label(el));
       if (frags.length === start) return;
@@ -257,25 +613,54 @@ const chrome = (() => {
     return { title: clean(document.title), url: location.href, text: out.join('\n').replace(/^\n+/, ''), items, table: [], media: shots };
   }
 
+  // full PNG support for terminal art: gray / RGB / palette (+tRNS) / alpha,
+  // 8- and 16-bit depth; alpha is composited over black
   function png(buf) {
-    let pos = 8, w, h, ch;
+    let pos = 8, w = 0, h = 0, depth = 8, ct = 0, pal = null, trns = null;
     const idat = [];
-    while (pos < buf.length) {
+    while (pos + 8 < buf.length) {
       const len = buf.readUInt32BE(pos), type = buf.toString('latin1', pos + 4, pos + 8), d = buf.subarray(pos + 8, pos + 8 + len);
-      if (type === 'IHDR') { w = d.readUInt32BE(0); h = d.readUInt32BE(4); ch = { 0: 1, 2: 3, 4: 2, 6: 4 }[d[9]]; }
-      if (type === 'IDAT') idat.push(d);
+      if (type === 'IHDR') { w = d.readUInt32BE(0); h = d.readUInt32BE(4); depth = d[8]; ct = d[9]; }
+      else if (type === 'PLTE') pal = Buffer.from(d);
+      else if (type === 'tRNS') trns = Buffer.from(d);
+      else if (type === 'IDAT') idat.push(d);
       pos += len + 12;
     }
-    const raw = require('zlib').inflateSync(Buffer.concat(idat)), row = w * ch, px = Buffer.alloc(row * h);
+    const bpp = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[ct] || 1;
+    if (!w || !h || !idat.length) return { w: 1, h: 1, ch: 1, px: Buffer.alloc(1) };
+    const raw = require('zlib').inflateSync(Buffer.concat(idat));
+    const row = Math.max(1, Math.ceil(w * bpp * depth / 8));
+    const px = Buffer.alloc(row * h);
     for (let y = 0, i = 0; y < h; y++) {
       const f = raw[i++];
       for (let x = 0; x < row; x++, i++) {
-        const o = y * row + x, a = x >= ch ? px[o - ch] : 0, b = y ? px[o - row] : 0, c = x >= ch && y ? px[o - row - ch] : 0;
+        const o = y * row + x, a = x >= bpp ? px[o - bpp] : 0, b = y ? px[o - row] : 0, c = x >= bpp && y ? px[o - row - bpp] : 0;
         const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
-        px[o] = raw[i] + [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][f];
+        px[o] = (raw[i] + [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][f]) & 255;
       }
     }
-    return { w, h, ch, px };
+    const sample = (y, x) => {
+      if (depth === 8) { const o = y * row + x * bpp; return Array.from({ length: bpp }, (_, c) => px[o + c]); }
+      if (depth === 16) { const o = y * row + x * bpp * 2; return Array.from({ length: bpp }, (_, c) => px[o + c * 2]); }
+      const bit = y * row * 8 + x * depth, v = (px[bit >> 3] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+      return [ct === 3 ? v : Math.round(v * 255 / ((1 << depth) - 1))];
+    };
+    const outCh = ct === 2 || ct === 3 || ct === 6 ? 3 : 1;
+    const outp = Buffer.alloc(w * h * outCh);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const s = sample(y, x), o = y * w * outCh + x * outCh;
+      if (ct === 0) outp[o] = s[0];
+      else if (ct === 2) { outp[o] = s[0]; outp[o + 1] = s[1]; outp[o + 2] = s[2]; }
+      else if (ct === 3) {
+        if (!pal || s[0] * 3 + 2 >= pal.length) continue;
+        let r = pal[s[0] * 3], g = pal[s[0] * 3 + 1], b = pal[s[0] * 3 + 2];
+        if (trns && trns[s[0]] !== undefined) { const al = trns[s[0]] / 255; r = Math.round(r * al); g = Math.round(g * al); b = Math.round(b * al); }
+        outp[o] = r; outp[o + 1] = g; outp[o + 2] = b;
+      }
+      else if (ct === 4) outp[o] = Math.round(s[0] * s[1] / 255);
+      else if (ct === 6) { const al = s[3] / 255; outp[o] = Math.round(s[0] * al); outp[o + 1] = Math.round(s[1] * al); outp[o + 2] = Math.round(s[2] * al); }
+    }
+    return { w, h, ch: outCh, px: outp };
   }
   const style = code => {
     const full = `\x1b[${code}m`;
@@ -283,26 +668,64 @@ const chrome = (() => {
     if (i < 0) i = styles.push(full) - 1;
     return String.fromCodePoint(0xF0000 + i);
   };
+  // crop a decoded PNG to a viewport rect (fallback path: full capture + crop)
+  function cropImg(img, c) {
+    const x = Math.max(0, Math.min(c.x | 0, img.w - 1)), y = Math.max(0, Math.min(c.y | 0, img.h - 1));
+    const w = Math.max(1, Math.min(c.width | 0, img.w - x)), h = Math.max(1, Math.min(c.height | 0, img.h - y));
+    const px = Buffer.alloc(w * h * img.ch);
+    for (let yy = 0; yy < h; yy++) {
+      const src = ((y + yy) * img.w + x) * img.ch;
+      img.px.copy(px, yy * w * img.ch, src, Math.min(src + w * img.ch, img.px.length));
+    }
+    return { w, h, ch: img.ch, px };
+  }
   async function shot(t, m, maxW, maxH, enlarge) {
-    let w = Math.max(1, Math.min(maxW, enlarge ? maxW : Math.round(m.w / 8)));
-    let h = Math.max(1, Math.round(m.h / m.w * w / 2));
-    if (h > maxH) { h = maxH; w = Math.max(1, Math.min(maxW, Math.round(h * 2 * m.w / m.h))); }
+    const mx = Number(m.x) || 0, my = Number(m.y) || 0;
+    const mw = Number(m.w) > 0 ? m.w : 320, mh = Number(m.h) > 0 ? m.h : 160;
+    let w = Math.max(1, Math.min(maxW || 80, enlarge ? (maxW || 80) : Math.round(mw / 8)));
+    let h = Math.max(1, Math.round(mh / mw * w / 2));
+    if (h > (maxH || 30)) { h = maxH || 30; w = Math.max(1, Math.min(maxW || 80, Math.round(h * 2 * mw / mh))); }
     if (m.cols && !enlarge) { w = m.cols; h = m.rows; }
+    const blank = () => Array.from({ length: Math.max(1, h) }, () => ' '.repeat(Math.max(1, w)));
     await send('Page.bringToFront', {}, t.cdp.sid);
-    const r = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true,
-      clip: { x: m.x, y: m.y, width: m.w, height: m.h, scale: w / m.w } }, t.cdp.sid);
-    const img = png(Buffer.from(r.data, 'base64'));
-    const gray = (x, y) => {
-      const o = (Math.floor(y * img.h / (h * 2)) * img.w + Math.floor(x * img.w / w)) * img.ch;
-      const v = img.ch < 3 ? img.px[o] : 0.299 * img.px[o] + 0.587 * img.px[o + 1] + 0.114 * img.px[o + 2];
-      return Math.round(v / 11) * 11;
+    // capture at up to 2x the target pixel density so the block average below
+    // has real data to work with instead of point-sampling one noisy pixel
+    const scale = Math.min(1, Math.max(w / mw, (2 * w) / mw));
+    let r = null;
+    try {
+      r = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true,
+        clip: { x: mx, y: my, width: mw, height: mh, scale } }, t.cdp.sid);
+    } catch {}
+    if (!r || !r.data) return blank();   // never crash the page load on a failed capture
+    let img;
+    try {
+      img = png(Buffer.from(r.data, 'base64'));
+      if (r.crop) img = cropImg(img, r.crop);
+    } catch { return blank(); }
+    if (img.w < 2 || img.h < 2) return blank();
+    const at = (x, y) => {   // average the pixel block that maps to this half-cell
+      const x0 = Math.floor(x * img.w / w), x1 = Math.min(img.w, Math.max(x0 + 1, Math.ceil((x + 1) * img.w / w)));
+      const y0 = Math.floor(y * img.h / (h * 2)), y1 = Math.min(img.h, Math.max(y0 + 1, Math.ceil((y + 1) * img.h / (h * 2))));
+      const sx = Math.max(1, Math.floor((x1 - x0) / 4)), sy = Math.max(1, Math.floor((y1 - y0) / 4));
+      let rr = 0, gg = 0, bb = 0, n = 0;
+      for (let yy = y0; yy < y1; yy += sy) for (let xx = x0; xx < x1; xx += sx) {
+        const o = (yy * img.w + xx) * img.ch;
+        rr += img.px[o]; gg += img.ch === 1 ? img.px[o] : img.px[o + 1]; bb += img.ch === 1 ? img.px[o] : img.px[o + 2]; n++;
+      }
+      return n ? [rr / n | 0, gg / n | 0, bb / n | 0] : [0, 0, 0];
     };
+    const lum = v => Math.round(0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2]);
+    const gq = v => Math.round(v / 11) * 11, cq = v => Math.round(v / 17) * 17;
     return Array.from({ length: h }, (_, y) => {
       let line = '\uE001', last = '';
       for (let x = 0; x < w; x++) {
-        const a = gray(x, y * 2), b = gray(x, y * 2 + 1), code = `38;2;${a};${a};${a};48;2;${b};${b};${b}`;
+        const a = at(x, y * 2), b = at(x, y * 2 + 1);
+        // monochrome mode keeps the grayscale art; color mode uses true RGB halves
+        const code = mono
+        ? `38;2;${gq(lum(a))};${gq(lum(a))};${gq(lum(a))};48;2;${gq(lum(b))};${gq(lum(b))};${gq(lum(b))}`
+        : `38;2;${cq(a[0])};${cq(a[1])};${cq(a[2])};48;2;${cq(b[0])};${cq(b[1])};${cq(b[2])}`;
         if (code !== last) line += style(last = code);
-        line += '▀';
+        line += '\u2580';
       }
       return line + style('0');
     });
@@ -311,7 +734,10 @@ const chrome = (() => {
     const m = await js(t, `{ const e = window.__it[${i}];
     if (e.tagName === 'VIDEO') { e.muted = false; e.play().catch(() => {}); }
     const r = e.getBoundingClientRect(); ({ x: r.x + scrollX, y: r.y + scrollY, w: r.width, h: r.height }); }`);
-    return shot(t, m, maxW, maxH, true);
+    const art = await shot(t, m, maxW, maxH, true);
+    const meta = await js(t, `{ const e = window.__it[${i}];
+    (e.tagName === 'VIDEO' || e.tagName === 'AUDIO') ? { t: e.currentTime || 0, dur: e.duration || 0, playing: !e.paused, vol: e.volume, muted: e.muted } : null }`).catch(() => null);
+    return { art, meta };
   }
   async function read(t) {
     // lay the page out like a browser window the size of this terminal (at least 800px wide)
@@ -395,6 +821,7 @@ const chrome = (() => {
   }
   // flip ad blocking for a live target (toggle key / settings page)
   async function adblockSet(t, on) {
+    if (ENGINE === 'firefox') await setIntercept();
     if (!t.cdp || t.cdp.proc !== proc) return;
     const sid = t.cdp.sid;
     try {
@@ -414,14 +841,14 @@ const chrome = (() => {
       if (t.cdp.ctx) send('Target.disposeBrowserContext', { browserContextId: t.cdp.ctx }).catch(() => {});
     }
   }
-  const kill = () => proc?.kill();
+  const kill = () => { try { wsClose?.(); } catch {}; proc?.kill(); };
 
   const cdp = async (t, method, params) => send(method, params, await session(t));
   async function load(t, url) {
     const r = await send('Page.navigate', { url }, await session(t));
     if (r.errorText) throw new Error(r.errorText);
   }
-  return { available: !!bin, js, cdp, load, styles, toggle, pause, frame, open, read, activate, fill, close, kill, adblock: adblockSet, adCount: () => adHits, downloadHook: f => dlHook = f };
+  return { available: !!ENGINE, engineName: ENGINE === 'firefox' ? 'Firefox' : ENGINE ? 'Chromium' : '', js, evalJS, cdp, load, styles, toggle, pause, frame, open, read, activate, fill, close, kill, adblock: adblockSet, adCount: () => adHits, downloadHook: f => dlHook = f, logs, netLog };
 })();
 
 const DIR = path.join(os.homedir(), '.intaanetto');
@@ -721,7 +1148,7 @@ const BANGS = { yt: 'https://www.youtube.com/results?search_query=', gh: 'https:
       const sites = ['about:config'];
       const L = ['', ...logoLines(w).map(l => center(l)), ''];
       if (String(cfg.greeting).trim()) L.push(center(D + cfg.greeting));
-      if (cfg.show.stats) L.push(center(D + `JS + CSS ${chrome.available ? 'ON' : 'OFF (install chromium)'}  ·  adblock ${cfg.adblock ? 'ON' : 'OFF'}  ·  ads blocked: ${adsBlocked + chrome.adCount()}`));
+      if (cfg.show.stats) L.push(center(D + `JS + CSS ${chrome.available ? 'ON · ' + chrome.engineName : 'OFF (install firefox)'}  ·  adblock ${cfg.adblock ? 'ON' : 'OFF'}  ·  ads blocked: ${adsBlocked + chrome.adCount()}`));
       L.push('');
       L.push(...box('SEARCH · ' + (cfg.search?.engine || 'duckduckgo'), ['', '  ' + A + '»  ' + (typing ? TX : D) + query, ''], T.accent), '');
       if (cfg.show.keys) L.push(...box('KEYS', [
@@ -729,7 +1156,7 @@ const BANGS = { yt: 'https://www.youtube.com/results?search_query=', gh: 'https:
         'Tab  switch tab        b ]  back/forward', 'j k Space  scroll      r  reload   u  re-read',
         'h  home                q  quit', 's  search box          ctrl+s  spotlight (center)',
                                        'ctrl+f  find in page   P  private tab', 'd  bookmark            T  reopen closed tab',
-                                       '?  menu (or click ☰)   v  picture view', 'B bookmarks  Y history :clear history|all',
+                                       '?  menu (or click ☰)   v  picture view', 'F12 devtools (JS/CSS/DOM)', 'B bookmarks  Y history :clear history|all',
                                        ',  home settings       n  open link in new tab', 'a  adblock ON/OFF      m  play / pause sound']), '');
       L.push('', center(D + 'customize this page: press ' + A + ',' + D + ' or open ' + `\uE000settings\uE001[1]`));
       return makePage('about:home', 'Home', L.join('\n'), sites);
@@ -826,25 +1253,49 @@ const BANGS = { yt: 'https://www.youtube.com/results?search_query=', gh: 'https:
       render();
     }
 
-    let viewing = 0;
+    let viewing = 0, viewingItem = 0;
+    const fmtT = s => { s = Math.max(0, s || 0); return Math.floor(s / 60) + ':' + String(Math.floor(s) % 60).padStart(2, '0'); };
     async function view(i) {
       const t = tab(), id = ++viewing;
+      viewingItem = i;
       let p = page();
       mode = 'view';
       out.write('\x1b[H\x1b[2J Loading... (any key to close)');
       try {
         if (t.live !== p.gen) { p = await chrome.open(t, p.url); t.hist[t.pos] = p; }
         do {
-          const art = await chrome.frame(t, i, (out.columns || 80) - 2, (out.rows || 24) - 2);
+          const r = await chrome.frame(t, i, (out.columns || 80) - 2, (out.rows || 24) - 3);
           if (id !== viewing) return;
-          out.write('\x1b[H' + art.map(l => ' ' + paint(l) + '\x1b[K').join('\r\n') + '\r\n\x1b[2m any key to close\x1b[0m\x1b[J');
+          const m = r.meta, isVid = !!p.items[i]?.video && m && m.dur;
+          const bar = isVid
+          ? ` ${m.playing ? '▶' : '‖'} ${fmtT(m.t)} / ${fmtT(m.dur)}${m.muted ? ' ·muted' : ''}   ← → seek 10s · space play/pause · ↑↓ volume · m mute · other key close`
+          : m && m.vol !== undefined ? ` ${m.muted ? 'muted' : 'volume ' + Math.round((m.vol || 0) * 100) + '%'}   ↑↓ volume · space play · m mute · other key close`
+          : ' any key to close';
+          out.write('\x1b[H' + r.art.map(l => ' ' + paint(l) + '\x1b[K').join('\r\n') + '\r\n\x1b[2m' + bar.slice(0, (out.columns || 80) - 2) + '\x1b[0m\x1b[J');
           if (!p.items[i]?.video) break;
-          await new Promise(r => setTimeout(r, 80));
+          await new Promise(r2 => setTimeout(r2, 80));
         } while (id === viewing);
       } catch (e) {
         if (id !== viewing) return;
         mode = 'normal'; status = 'Failed: ' + e.message; render();
       }
+    }
+    // keys inside the media viewer: seek / play / volume; anything else closes it
+    function viewKey(str, key) {
+      const i = viewingItem, t = tab(), k = key.name;
+      const acts = {
+        left: 'e.currentTime = Math.max(0, e.currentTime - 10)',
+        right: 'e.currentTime = Math.min(e.duration || 1e9, e.currentTime + 10)',
+        up: 'e.volume = Math.min(1, e.volume + 0.1); e.muted = false',
+        down: 'e.volume = Math.max(0, e.volume - 0.1)',
+        space: 'e.paused ? e.play().catch(() => {}) : e.pause()',
+        m: 'e.muted = !e.muted',
+      }[k] || (str === 'm' ? 'e.muted = !e.muted' : null);
+      if (acts) {
+        chrome.js(t, `{ const e = window.__it[${i}]; if (e && (e.tagName === 'VIDEO' || e.tagName === 'AUDIO')) { ${acts}; } }`).catch(() => {});
+        return;   // the viewer loop repaints with the new state
+      }
+      viewing++; chrome.pause(tab()); mode = 'normal'; out.write('\x1b[2J'); return render();
     }
 
     function submit(raw) {
@@ -1006,6 +1457,7 @@ const BANGS = { yt: 'https://www.youtube.com/results?search_query=', gh: 'https:
       if (mode === 'view') return;
       if (!page().visual) clearImage();
       if (mode === 'menu') return drawMenu();
+      if (mode === 'dev') return drawDev();
       const W = out.columns || 80, H = viewHeight(), p = page(), t = tab(), L = lines();
       const each = Math.max(6, Math.min(22, Math.floor(W / tabs.length)));
       const from = Math.max(0, cur - Math.floor(W / each) + 1);
@@ -1520,8 +1972,8 @@ const SPECIAL = { return: ['Enter', 13, '\r'], backspace: ['Backspace', 8], tab:
   }
 
   /* ----- menu ----- */
-  const MENU = [['New tab', 't'], ['New private tab', 'P'], ['Reopen closed tab', 'T'], ['Close tab', 'x'], ['Find in page', 'ctrl+f'], ['Spotlight search', 'ctrl+s'], ['Back', 'b'], ['Forward', ']'], ['Reload', 'r'], ['Home', 'h'], ['Home settings', ','], ['Ad blocker on/off', 'a'], ['Open URL / search', 'g'],
-['Bookmark this page', 'd'], ['Bookmarks', 'B'], ['History', 'Y'], ['Text view / Picture view', 'v'], ['Mono / Color', 'c'],
+  const MENU = [['New tab', 't'], ['New private tab', 'P'], ['Reopen closed tab', 'T'], ['Close tab', 'x'], ['Find in page', 'ctrl+f'], ['Spotlight search', 'ctrl+s'], ['DevTools (F12)', 'f12'], ['Back', 'b'], ['Forward', ']'], ['Reload', 'r'], ['Home', 'h'], ['Home settings', ','], ['Ad blocker on/off', 'a'], ['Open URL / search', 'g'],
+  ['Bookmark this page', 'd'], ['Bookmarks', 'B'], ['History', 'Y'], ['Text view / Picture view', 'v'], ['Mono / Color', 'c'],
 ['Zoom in', '+'], ['Zoom out', '-'], ['Play / Pause sound', 'm'], ['Quit', 'q']];
 function menuBox() {
   const rows = out.rows || 24, fits = Math.max(1, rows - 4), from = Math.max(0, menuAt - fits + 1);
@@ -1537,342 +1989,561 @@ function drawMenu() {
 }
 function openMenu() { mode = 'menu'; menuAt = 0; clearImage(); out.write('\x1b[2J'); render(); }
 function closeMenu() { mode = 'normal'; out.write('\x1b[2J'); render(); }
-function menuKey(str, key) {
-  const run = c => { closeMenu(); c.startsWith('ctrl+') ? onKey('', { name: c.slice(5), ctrl: true }) : onKey(c, { name: c }); };
-  if (key.name === 'up' || str === 'k') menuAt = (menuAt + MENU.length - 1) % MENU.length;
-  else if (key.name === 'down' || str === 'j') menuAt = (menuAt + 1) % MENU.length;
-  else if (key.name === 'return') return run(MENU[menuAt][1]);
-  else if (key.name === 'escape' || str === '?') return closeMenu();
-  else if (MENU.some(m => m[1] === str)) return run(str);
-  out.write('\x1b[2J'); drawMenu();
-}
 
-// keys added by the web view; returns true when handled
-function extraKey(str, key) {
-  const p = page(), t = tab(), k = key.name;
-  const redraw = () => { img.data = ''; render(); };
-  if (str === '?' || k === 'escape' && !t.loading) openMenu();
-  else if (str === 'd') {
-    if (!data.marks.some(m => m.url === p.url)) data.marks.push({ url: p.url, title: p.title });
-    saveData(); status = '★ Bookmarked'; render();
-  } else if (str === 'B') go('about:bookmarks');
-  else if (str === 'Y') go('about:history');
-  else if (str === ',') go('about:config');
-  else if (str === 'T') reopenTab();
-  else if (str === 'P') { newTab(true); status = 'New private tab  (history + cookies are not saved)'; render(); }
-  else if (str === 'a') toggleAds();
-  else if (str === 'v') {
-    if (!chrome.available) return false;
-    visual = !visual && GFX;
-    clearImage(); out.write('\x1b[2J');
-    if (!GFX) { status = 'Web view needs Konsole, Kitty, WezTerm or Ghostty'; render(); }
-    else if (/^https?:/.test(p.url)) go(p.url, t, true); else render();
-  } else if (str === 'c') { mono = !mono; status = mono ? 'Monochrome' : 'Color'; redraw(); }
-  else if (str === '+' || str === '=') { zoom = Math.min(2.5, zoom + 0.1); redraw(); }
-  else if (str === '-') { zoom = Math.max(0.5, zoom - 0.1); redraw(); }
-  else if (!p.visual) return false;
-  else if (str === 'f') showHints();
-  else if (str === 'i') { mode = 'insert'; status = 'TYPING  (Esc to stop)'; render(); }
-  else if (str === 'j' || k === 'down') wheel(80);
-  else if (str === 'k' || k === 'up') wheel(-80);
-  else if (str === ' ' || k === 'pagedown') wheel(size().height * 0.8);
-  else if (k === 'pageup') wheel(-size().height * 0.8);
-  else return false;
-  return true;
-}
-
-function mouse(b, x, y) {
-  const p = page(), cols = out.columns, press = (str, name = str) => onKey(str, { name });
-  if (b === 64 || b === 65) {
-    const d = b === 64 ? -1 : 1;
-    if (mode === 'menu') return;
-    if (p.visual) return wheel(d * 100);
-    p.scroll += d * 3; return render();
-  }
-  if (b === 1) return middleClick(p, x, y, cols);          // middle click: open link in new tab
-  if (b === 2) {                                            // right click: close tab / menu
-    if (mode === 'menu') return closeMenu();
-    if (mode !== 'normal') { mode = 'normal'; status = ''; }
-    if (y === 1) {
-      const each = Math.max(6, Math.min(22, Math.floor(cols / tabs.length)));
-      const i = Math.max(0, cur - Math.floor(cols / each) + 1) + Math.floor((x - 1) / each);
-      if (i < tabs.length) {
-        const t = tabs[i];
-        t.req++; chrome.close(t);
-        closed.push(tabs.splice(i, 1)[0]);
-        if (closed.length > 24) closed.shift();
-        if (!tabs.length) return quit();
-        cur = Math.min(cur, tabs.length - 1);
-        saveSession();
-      }
-      return render();
+/* ---------------- devtools (F12): elements · console · network · storage · info ---------------- */
+let dt = null;
+const DT_TABS = [['elements', 'Elements'], ['console', 'Console'], ['network', 'Network'], ['storage', 'Storage'], ['info', 'Info']];
+const DEV_TREE = `(() => {
+  const out = [], els = [];
+  (function walk(el, d) {
+    if (!el || d > 5 || out.length > 1200) return;
+    for (const k of el.children) {
+      let txt = '';
+      for (const n of k.childNodes) if (n.nodeType === 3 && n.nodeValue.trim()) { txt = n.nodeValue.trim().replace(/\\s+/g, ' ').slice(0, 60); break; }
+      out.push({ d, tag: k.tagName.toLowerCase(), id: k.id || '', cls: (typeof k.className === 'string' ? k.className : '').replace(/\\s+/g, ' ').slice(0, 48), kids: k.children.length, txt });
+      els.push(k);
+      walk(k, d + 1);
     }
-    return openMenu();
-  }
-  if (b !== 0) return;
-  if (mode === 'menu') {
-    const m = menuBox(), i = y - m.top - 1;
-    if (i >= 0 && i < m.list.length && x >= m.left && x < m.left + 36) { menuAt = i + m.from; return press('\r', 'return'); }
-    return closeMenu();
-  }
-  if (mode !== 'normal') { mode = 'normal'; status = ''; }
-  if (y === 1) {
-    const each = Math.max(6, Math.min(22, Math.floor(cols / tabs.length)));
-    const i = Math.max(0, cur - Math.floor(cols / each) + 1) + Math.floor((x - 1) / each);
-    if (i < tabs.length) { cur = i; img.data = ''; wake(tabs[i]); } else newTab();
-    return render();
-  }
-  if (y === 2) {
-    if (x > cols - 3) return openMenu();
-    return press(x <= 3 ? 'b' : x <= 6 ? ']' : x <= 9 ? 'r' : x <= 12 ? 'h' : 'g');
-  }
-  if (y >= (out.rows || 24)) return;
-  if (p.visual) return click((x - 0.5) * cell.w / zoom, (y - 2.5) * cell.h / zoom);
-  if (CFG_URL.test(p.url)) {
-    const li = p.scroll + y - 4, cx = x - 1 - Math.max(1, Math.floor((cols - p.w) / 2));
-    const sw = palHits.find(h => h.line === li && cx >= h.x0 && cx <= h.x1);
-    if (sw) { cfgCur = sw.i; return applyPick(PALETTE[sw.i]); }
-    const hit = cfgRows.find(r => r.line === li);
-    if (hit) { cfgCur = hit.i; cfgScroll(); cfgEnter(); }
-    return render();
-  }
-  // reader view: follow the [n] nearest to the click
-  const line = (lines()[p.scroll + y - 4] || '').replace(/[\uE000-\uE003\u{F0000}-\u{FFFFD}]/gu, '');
-  const col = x - 1 - Math.max(1, Math.floor((cols - p.w) / 2));
-  const hit = [...line.matchAll(/[\[(](\d+)[\])]/g)].find(m => col <= m.index + m[0].length);
-  if (hit) { num = hit[1]; press('\r', 'return'); }
-}
+  })(document.body || document.documentElement, 0);
+  window.__dtEls = els;
+  return out;
+})()`;
+const DEV_INSPECT = i => `(() => {
+  const e = (window.__dtEls || [])[${i}];
+  if (!e) return null;
+  const s = getComputedStyle(e), pick = {};
+  for (const p of ['display','position','color','background-color','font-size','font-family','font-weight','line-height','margin','padding','width','height','opacity','z-index','overflow']) pick[p] = s.getPropertyValue(p);
+  let html = e.outerHTML || ''; if (html.length > 600) html = html.slice(0, 600) + '...';
+  return { tag: e.tagName.toLowerCase(), id: e.id || '', cls: String(e.className || '').slice(0, 60), pick, html, kids: [...e.children].slice(0, 12).map(k => k.tagName.toLowerCase()) };
+})()`;
+const DEV_NET = `(() => {
+  const r = (performance.getEntriesByType('resource') || []).slice(-200).map(e => ({ m: e.initiatorType || '', u: e.name, st: '', sz: e.transferSize || 0, ms: Math.round(e.duration) }));
+  const doc = performance.getEntriesByType('navigation')[0];
+  if (doc) r.unshift({ m: 'doc', u: location.href, st: '', sz: doc.transferSize || 0, ms: Math.round(doc.duration) });
+  return r;
+})()`;
+const DEV_STO = `(() => {
+  const kv = s => { const o = []; try { for (let i = 0; i < s.length && o.length < 50; i++) { const k = s.key(i); o.push([k, String(s.getItem(k)).slice(0, 140)]); } } catch (e) {} return o; };
+  return { cookies: (document.cookie || '').split(/; */).filter(Boolean).slice(0, 50)
+    .map(c => [c.replace(/=.*$/, ''), decodeURIComponent(c.replace(/^[^=]*=/, '')).slice(0, 120)]),
+                  local: kv(localStorage), session: kv(sessionStorage) };
+})()`;
+const DEV_INFO = `(() => ({ url: location.href, title: document.title, ready: document.readyState,
+  nodes: document.getElementsByTagName('*').length, res: (performance.getEntriesByType('resource') || []).length,
+                          vw: innerWidth, vh: innerHeight, dpr: devicePixelRatio, ua: navigator.userAgent, lang: navigator.language, online: navigator.onLine }))()`;
+                          function openDev() {
+                            if (page().visual) { status = 'Press v for text view first'; return render(); }
+                            if (!chrome.available) { status = 'DevTools need Firefox or Chromium for live pages'; return render(); }
+                            mode = 'dev'; input = ''; caret = 0;
+                            dt = { tab: 'elements', sel: 0, scroll: 0, det: null, tree: null, net: [], sto: null, info: null, err: '',
+                              log: [], logAt: 0, hist: [], histAt: -1, input: '', caret2: 0 };
+                              dtLoad();
+                              out.write('\x1b[2J');
+                              render();
+                          }
+                          function closeDev() { mode = 'normal'; dt = null; input = ''; caret = 0; out.write('\x1b[2J'); render(); }
+                          function devTab(name) { if (!dt) return; dt.tab = name; dt.scroll = 0; dt.sel = 0; dt.det = null; dt.err = ''; dtLoad(); out.write('\x1b[2J'); render(); }
+                          function pullLog() {
+                            const ls = chrome.logs || [];
+                            for (; dt.logAt < ls.length; dt.logAt++) dt.log.push({ k: ls[dt.logAt].level === 'error' ? 'err' : 'log', text: `[${ls[dt.logAt].level}] ${ls[dt.logAt].text}` });
+                            if (dt.log.length > 400) dt.log.splice(0, dt.log.length - 400);
+                          }
+                          async function dtLoad() {
+                            if (!dt) return;
+                            const t = tab(), q = { elements: DEV_TREE, network: DEV_NET, storage: DEV_STO, info: DEV_INFO }[dt.tab];
+                            if (!q) return render();
+                            try {
+                              const r = await chrome.evalJS(t, q);
+                              if (!dt) return;   // devtools closed while the query was in flight
+                              if (dt.tab === 'elements') dt.tree = r || [];
+                              else if (dt.tab === 'network') dt.net = r || [];
+                              else if (dt.tab === 'storage') dt.sto = r;
+                              else if (dt.tab === 'info') dt.info = r;
+                              dt.err = '';
+                            } catch (e) { if (dt) dt.err = String(e.message || e); }
+                            if (dt) render();
+                          }
+                          async function runConsole() {
+                            const src = dt.input.trim();
+                            dt.log.push({ k: 'in', text: '> ' + src });
+                            if (src) {
+                              dt.hist.push(src); dt.histAt = -1;
+                              dt.input = ''; dt.caret2 = 0;
+                              try { const r = await chrome.evalJS(tab(), src); if (!dt) return; dt.log.push({ k: 'out', text: typeof r === 'string' ? r : JSON.stringify(r)?.slice(0, 4000) ?? String(r) }); }
+                              catch (e) { if (!dt) return; dt.log.push({ k: 'err', text: String(e.message || e) }); }
+                            } else dt.input = '';
+                            if (!dt) return;
+                            if (dt.log.length > 400) dt.log.splice(0, dt.log.length - 400);
+                            render();
+                          }
+                          function devFollow() {
+                            const n = dt.tab === 'elements' ? (dt.tree || []).length : 500;
+                            dt.sel = Math.max(0, Math.min(dt.sel, Math.max(0, n - 1)));
+                            const H = (out.rows || 24) - 4;
+                            if (dt.sel < dt.scroll) dt.scroll = dt.sel;
+                            if (dt.sel >= dt.scroll + H) dt.scroll = dt.sel - H + 1;
+                          }
+                          function devKey(str, key) {
+                            const k = key.name;
+                            if (k === 'f12' || k === 'escape') return closeDev();
+                            if (!key.ctrl && !key.meta && str >= '1' && str <= '5') return devTab(DT_TABS[+str - 1][0]);
+                            if (dt.tab === 'console') {
+                              const a = [...dt.input];
+                              if (k === 'return') return runConsole();
+                              if (k === 'up') { if (dt.hist.length) { dt.histAt = dt.histAt < 0 ? dt.hist.length - 1 : Math.max(0, dt.histAt - 1); dt.input = dt.hist[dt.histAt]; dt.caret2 = [...dt.input].length; } return render(); }
+                              if (k === 'down') { if (dt.histAt >= 0) { dt.histAt++; if (dt.histAt >= dt.hist.length) { dt.histAt = -1; dt.input = ''; } else dt.input = dt.hist[dt.histAt]; dt.caret2 = [...dt.input].length; } return render(); }
+                              if (key.ctrl && k === 'l') { dt.log = []; return render(); }
+                              if (k === 'backspace') { if (dt.caret2) a.splice(--dt.caret2, 1); }
+                              else if (k === 'delete') a.splice(dt.caret2, 1);
+                              else if (k === 'left') dt.caret2 = Math.max(0, dt.caret2 - 1);
+                              else if (k === 'right') dt.caret2 = Math.min(a.length, dt.caret2 + 1);
+                              else if (k === 'home') dt.caret2 = 0;
+                              else if (k === 'end') dt.caret2 = a.length;
+                              else if (key.ctrl && k === 'u') { a.length = 0; dt.caret2 = 0; }
+                              else if (str && !key.ctrl && !key.meta) { const add = [...String(str).replace(/\s/g, ' ')]; a.splice(dt.caret2, 0, ...add); dt.caret2 += add.length; }
+                              dt.input = a.join('');
+                              return render();
+                            }
+                            if (k === 'down' || str === 'j') { if (dt.tab === 'elements') { dt.sel++; devFollow(); } else dt.scroll += 3; return render(); }
+                            if (k === 'up' || str === 'k') { if (dt.tab === 'elements') { dt.sel--; devFollow(); } else dt.scroll = Math.max(0, dt.scroll - 3); return render(); }
+                            if (dt.tab === 'elements' && str === 'g') { dt.sel = 0; devFollow(); return render(); }
+                            if (dt.tab === 'elements' && str === 'G') { dt.sel = 1e9; devFollow(); return render(); }
+                            if (k === 'return' && dt.tab === 'elements') {
+                              if (dt.det) { dt.det = null; return render(); }
+                              chrome.evalJS(tab(), DEV_INSPECT(dt.sel)).then(r => { if (!dt) return; dt.det = r || { tag: '?', pick: {}, html: '(gone)', kids: [] }; render(); })
+                              .catch(e => { if (!dt) return; dt.det = { tag: 'error', pick: {}, html: String(e.message || e), kids: [] }; render(); });
+                              return;
+                            }
+                            if (str === 'r') return dtLoad();
+                            render();
+                          }
+                          function drawDev() {
+                            const W = out.columns || 80, R = (out.rows || 24) - 2;
+                            const A = fg(cfg.theme.accent, true), D = fg(cfg.theme.dim), TX = fg(cfg.theme.text), E = '\x1b[0m';
+                            const head = A + ' DEVTOOLS ' + E + DT_TABS.map(([id, name], i) =>
+                            (dt.tab === id ? A + `[${i + 1}] ${name}` + E : D + ` ${i + 1} ${name} ` + E)).join(D + '|' + E);
+                            const body = [];
+                            const lim = R - 2;
+                            if (dt.tab === 'elements') {
+                              if (dt.det) {
+                                body.push(' ' + A + '<' + dt.det.tag + '>' + E + (dt.det.id ? '#' + dt.det.id : '') + (dt.det.cls ? ' .' + dt.det.cls.replace(/ /g, '.') : ''));
+                                body.push('');
+                                for (const [k2, v] of Object.entries(dt.det.pick || {})) body.push(' ' + D + k2.padEnd(17) + E + ' ' + fit(String(v), W - 22));
+                                body.push('');
+                                if ((dt.det.kids || []).length) body.push(' ' + D + 'children: ' + E + dt.det.kids.join(' '));
+                                body.push('');
+                                for (const ln of String(dt.det.html || '').replace(/></g, '>\n<').split('\n').slice(0, lim - body.length - 1)) body.push(D + ' ' + ln.slice(0, W - 3) + E);
+                              } else {
+                                if (dt.err) body.push(' \x1b[31m' + dt.err.slice(0, W - 4) + E);
+                                const tree = dt.tree || [];
+                                if (!tree.length && !dt.err) body.push(D + ' (no elements)' + E);
+                                tree.forEach((n, i) => {
+                                  if (i < dt.scroll || i >= dt.scroll + lim) return;
+                                  const sel = i === dt.sel;
+                                  body.push((sel ? '\x1b[7m' : '') + ' ' + '  '.repeat(n.d) + TX + n.tag + E + (n.id ? A + '#' + n.id + E : '') +
+                                  (n.cls ? D + '.' + n.cls.replace(/ /g, '.') + E : '') + (n.kids ? D + ` (${n.kids})` + E : '') + (n.txt ? ' ' + D + '"' + n.txt + '"' + E : '') + (sel ? '\x1b[27m' : ''));
+                                });
+                              }
+                            } else if (dt.tab === 'console') {
+                              pullLog();
+                              if (dt.err) body.push(' \x1b[31m' + dt.err.slice(0, W - 4) + E);
+                              const ent = dt.log.slice(-(lim - 2));
+                              for (const e of ent) {
+                                const pre = e.k === 'in' ? A + '>' + E + ' ' : e.k === 'err' ? '\x1b[31m!\x1b[0m ' : D + '.' + E + ' ';
+                                for (const ln of wrap(e.text, W - 4).slice(0, 8)) body.push(' ' + pre + ln);
+                                if (body.length >= lim - 2) break;
+                              }
+                              body.push('');
+                              body.push(' ' + A + 'js>' + E + ' ' + dt.input + '\x1b[7m \x1b[27m');
+                            } else if (dt.tab === 'network') {
+                              const live = (chrome.netLog || []);
+                              const rows = live.length ? live : (dt.net || []);
+                              if (dt.err) body.push(' \x1b[31m' + dt.err.slice(0, W - 4) + E);
+                              if (!rows.length) body.push(D + ' (no requests captured yet - open a page or press r)' + E);
+                              body.push(D + ' ' + 'method'.padEnd(9) + 'stat' + '   size   time  url' + E);
+                              for (const e of rows.slice(dt.scroll, dt.scroll + lim - body.length)) {
+                                const sz = e.sz >= 1048576 ? (e.sz / 1048576).toFixed(1) + 'M' : e.sz >= 1024 ? Math.round(e.sz / 1024) + 'k' : e.sz ? e.sz + 'B' : '';
+                                body.push(' ' + (e.method || '').padEnd(9) + String(e.status ?? '').padEnd(4) + sz.padStart(6) + String(e.ms || '').padStart(6) + '  ' + fit(String(e.url || ''), W - 30));
+                              }
+                            } else if (dt.tab === 'storage') {
+                              if (dt.err) body.push(' \x1b[31m' + dt.err.slice(0, W - 4) + E);
+                              const s = dt.sto || {};
+                              body.push(' ' + A + 'cookies (document.cookie)' + E);
+                              for (const [k2, v] of (s.cookies || []).slice(dt.scroll, dt.scroll + lim - 1)) body.push('   ' + k2 + D + ' = ' + E + fit(v, W - 10 - k2.length));
+                              body.push(' ' + A + 'localStorage' + E);
+                              for (const [k2, v] of (s.local || []).slice(0, lim - body.length - 2)) body.push('   ' + k2 + D + ' = ' + E + fit(v, W - 10 - k2.length));
+                              body.push(' ' + A + 'sessionStorage' + E);
+                              for (const [k2, v] of (s.session || []).slice(0, Math.max(0, lim - body.length - 1))) body.push('   ' + k2 + D + ' = ' + E + fit(v, W - 10 - k2.length));
+                            } else if (dt.tab === 'info') {
+                              if (dt.err) body.push(' \x1b[31m' + dt.err.slice(0, W - 4) + E);
+                              const i = dt.info || {}, pairs = [
+                                ['engine', (chrome.engineName || 'none') + (page().url.startsWith('about:') ? ' (about: page -> blank context)' : '')],
+                                ['url', i.url || page().url], ['title', i.title], ['readyState', i.ready],
+                                ['DOM nodes', i.nodes], ['resources', i.res], ['viewport', i.vw && i.vh ? `${i.vw} x ${i.vh} @ ${i.dpr}x` : ''],
+                                ['language', i.lang], ['online', String(i.online)], ['user agent', i.ua],
+                                ['adblock', cfg.adblock ? `ON (blocked: ${adsBlocked + chrome.adCount()})` : 'OFF'],
+                                ['tab', (tab().priv ? 'private' : 'normal') + (tab().loading ? ' · loading' : '')],
+                              ];
+                              for (const [k2, v] of pairs) for (const [j, ln] of wrap(String(v ?? ''), W - 22).entries()) body.push(' ' + D + (j ? ''.padEnd(17) : k2.padEnd(17)) + E + ' ' + ln);
+                            }
+                            while (body.length < lim) body.push('');
+                            const hint = { elements: 'j k move · Enter inspect · g/G ends · r refresh', console: 'Enter run · up/down history · ctrl+u clear line · ctrl+L clear',
+                              network: 'j k scroll · r refresh', storage: 'r refresh', info: 'r refresh' }[dt.tab];
+                              const rows = [head, D + '─'.repeat(W) + E, ...body.slice(0, lim), D + ' ' + (hint || '') + '  ·  1-5 tabs · F12/Esc close' + E];
+                              // paint() converts the deferred style markers to real ANSI (same as page text)
+                              out.write('\x1b[?25l\x1b[H' + rows.map(s => paint(s) + '\x1b[K').join('\r\n'));
+                          }
+                          function menuKey(str, key) {
+                            const run = c => { closeMenu(); c.startsWith('ctrl+') ? onKey('', { name: c.slice(5), ctrl: true }) : onKey(c, { name: c }); };
+                            if (key.name === 'up' || str === 'k') menuAt = (menuAt + MENU.length - 1) % MENU.length;
+                            else if (key.name === 'down' || str === 'j') menuAt = (menuAt + 1) % MENU.length;
+                            else if (key.name === 'return') return run(MENU[menuAt][1]);
+                            else if (key.name === 'escape' || str === '?') return closeMenu();
+                            else if (MENU.some(m => m[1] === str)) return run(str);
+                            out.write('\x1b[2J'); drawMenu();
+                          }
 
-// middle click: open the link under the cursor in a new tab
-function middleClick(p, x, y, cols) {
-  if (mode === 'menu' || mode === 'view') return;
-  const t = tab();
-  if (p.visual) {
-    const px = (x - 0.5) * cell.w / zoom, py = (y - 2.5) * cell.h / zoom;
-    return chrome.js(t, `(document.elementFromPoint(${px},${py})?.closest('a[href]')||{}).href||''`)
-    .then(u => { if (/^https?:/.test(u || '')) { newTab(); go(u); } }).catch(() => {});
-  }
-  if (y < 3 || y >= (out.rows || 24)) return;
-  const line = (lines()[p.scroll + y - 4] || '').replace(/[\uE000-\uE003\u{F0000}-\u{FFFFD}]/gu, '');
-  const col = x - 1 - Math.max(1, Math.floor((cols - p.w) / 2));
-  const hit = [...line.matchAll(/[\[(](\d+)[\])]/g)].find(m => col <= m.index + m[0].length);
-  const url = hit && /^https?:/.test(p.links[hit[1] - 1] || '') ? p.links[hit[1] - 1] : null;
-  if (url) { newTab(); go(url); }
-}
+                          // keys added by the web view; returns true when handled
+                          function extraKey(str, key) {
+                            const p = page(), t = tab(), k = key.name;
+                            const redraw = () => { img.data = ''; render(); };
+                            if (str === '?' || k === 'escape' && !t.loading) openMenu();
+                            else if (str === 'd') {
+                              if (!data.marks.some(m => m.url === p.url)) data.marks.push({ url: p.url, title: p.title });
+                              saveData(); status = '★ Bookmarked'; render();
+                            } else if (str === 'B') go('about:bookmarks');
+                            else if (str === 'Y') go('about:history');
+                            else if (str === ',') go('about:config');
+                            else if (str === 'T') reopenTab();
+                            else if (str === 'P') { newTab(true); status = 'New private tab  (history + cookies are not saved)'; render(); }
+                            else if (str === 'a') toggleAds();
+                            else if (str === 'v') {
+                              if (!chrome.available) return false;
+                              visual = !visual && GFX;
+                              clearImage(); out.write('\x1b[2J');
+                              if (!GFX) { status = 'Web view needs Konsole, Kitty, WezTerm or Ghostty'; render(); }
+                              else if (/^https?:/.test(p.url)) go(p.url, t, true); else render();
+                            } else if (str === 'c') { mono = !mono; status = mono ? 'Monochrome' : 'Color'; redraw(); }
+                            else if (str === '+' || str === '=') { zoom = Math.min(2.5, zoom + 0.1); redraw(); }
+                            else if (str === '-') { zoom = Math.max(0.5, zoom - 0.1); redraw(); }
+                            else if (!p.visual) return false;
+                            else if (str === 'f') showHints();
+                            else if (str === 'i') { mode = 'insert'; status = 'TYPING  (Esc to stop)'; render(); }
+                            else if (str === 'j' || k === 'down') wheel(80);
+                            else if (str === 'k' || k === 'up') wheel(-80);
+                            else if (str === ' ' || k === 'pagedown') wheel(size().height * 0.8);
+                            else if (k === 'pageup') wheel(-size().height * 0.8);
+                            else return false;
+                            return true;
+                          }
 
-/* ---------------- input ---------------- */
-function quit(err) {
-  try { saveSession(); } catch {}
-  chrome.kill();
-  if (process.stdin.isTTY) process.stdin.setRawMode(false);
-  clearImage();
-  out.write('\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l');
-  if (err) console.error(err);
-  process.exit(err ? 1 : 0);
-}
+                          function mouse(b, x, y) {
+                            const p = page(), cols = out.columns, press = (str, name = str) => onKey(str, { name });
+                            if (mode === 'dev') {
+                              if (b === 64 || b === 65) { if (dt.tab === 'elements') { dt.sel += b === 64 ? -3 : 3; devFollow(); } else dt.scroll = Math.max(0, dt.scroll + (b === 64 ? -3 : 3)); render(); }
+                              return;
+                            }
+                            if (b === 64 || b === 65) {
+                              const d = b === 64 ? -1 : 1;
+                              if (mode === 'menu') return;
+                              if (p.visual) return wheel(d * 100);
+                              p.scroll += d * 3; return render();
+                            }
+                            if (b === 1) return middleClick(p, x, y, cols);          // middle click: open link in new tab
+                            if (b === 2) {                                            // right click: close tab / menu
+                              if (mode === 'menu') return closeMenu();
+                              if (mode === 'dev') return;
+                              if (mode !== 'normal') { mode = 'normal'; status = ''; }
+                              if (y === 1) {
+                                const each = Math.max(6, Math.min(22, Math.floor(cols / tabs.length)));
+                                const i = Math.max(0, cur - Math.floor(cols / each) + 1) + Math.floor((x - 1) / each);
+                                if (i < tabs.length) {
+                                  const t = tabs[i];
+                                  t.req++; chrome.close(t);
+                                  closed.push(tabs.splice(i, 1)[0]);
+                                  if (closed.length > 24) closed.shift();
+                                  if (!tabs.length) return quit();
+                                  cur = Math.min(cur, tabs.length - 1);
+                                  saveSession();
+                                }
+                                return render();
+                              }
+                              return openMenu();
+                            }
+                            if (b !== 0) return;
+                            if (mode === 'menu') {
+                              const m = menuBox(), i = y - m.top - 1;
+                              if (i >= 0 && i < m.list.length && x >= m.left && x < m.left + 36) { menuAt = i + m.from; return press('\r', 'return'); }
+                              return closeMenu();
+                            }
+                            if (mode === 'dev') return;
+                            if (mode !== 'normal') { mode = 'normal'; status = ''; }
+                            if (y === 1) {
+                              const each = Math.max(6, Math.min(22, Math.floor(cols / tabs.length)));
+                              const i = Math.max(0, cur - Math.floor(cols / each) + 1) + Math.floor((x - 1) / each);
+                              if (i < tabs.length) { cur = i; img.data = ''; wake(tabs[i]); } else newTab();
+                              return render();
+                            }
+                            if (y === 2) {
+                              if (x > cols - 3) return openMenu();
+                              return press(x <= 3 ? 'b' : x <= 6 ? ']' : x <= 9 ? 'r' : x <= 12 ? 'h' : 'g');
+                            }
+                            if (y >= (out.rows || 24)) return;
+                            if (p.visual) return click((x - 0.5) * cell.w / zoom, (y - 2.5) * cell.h / zoom);
+                            if (CFG_URL.test(p.url)) {
+                              const li = p.scroll + y - 4, cx = x - 1 - Math.max(1, Math.floor((cols - p.w) / 2));
+                              const sw = palHits.find(h => h.line === li && cx >= h.x0 && cx <= h.x1);
+                              if (sw) { cfgCur = sw.i; return applyPick(PALETTE[sw.i]); }
+                              const hit = cfgRows.find(r => r.line === li);
+                              if (hit) { cfgCur = hit.i; cfgScroll(); cfgEnter(); }
+                              return render();
+                            }
+                            // reader view: follow the [n] nearest to the click
+                            const line = (lines()[p.scroll + y - 4] || '').replace(/[\uE000-\uE003\u{F0000}-\u{FFFFD}]/gu, '');
+                            const col = x - 1 - Math.max(1, Math.floor((cols - p.w) / 2));
+                            const hit = [...line.matchAll(/[\[(](\d+)[\])]/g)].find(m => col <= m.index + m[0].length);
+                            if (hit) { num = hit[1]; press('\r', 'return'); }
+                          }
 
-function editKey(str, key) {
-  const a = [...input];
-  if (key.name === 'return') {
-    const was = mode;
-    mode = 'normal';
-    return was === 'field' ? act(field, input) : was === 'cfginput' ? cfgCommit(input) : submit(input);
-  }
-  if (key.name === 'escape') { if (mode === 'cfginput') cfgInput = null; mode = 'normal'; }
-  else if (key.name === 'backspace') { if (caret) a.splice(--caret, 1); }
-  else if (key.name === 'delete') a.splice(caret, 1);
-  else if (key.name === 'left') caret = Math.max(0, caret - 1);
-  else if (key.name === 'right') caret = Math.min(a.length, caret + 1);
-  else if (key.name === 'home') caret = 0;
-  else if (key.name === 'end') caret = a.length;
-  else if (key.ctrl && key.name === 'u') { a.length = 0; caret = 0; }
-  else if (str && !key.ctrl && !key.meta) {
-    const add = [...clean(str).replace(/\s/g, ' ')];
-    a.splice(caret, 0, ...add); caret += add.length;
-  }
-  input = a.join('');
-  if (mode === 'find') {
-    const p = page();
-    p.find = findHits(p);
-    status = p.find.hits.length ? `Hit ${Math.min(p.find.idx + 1, p.find.hits.length)}/${p.find.hits.length}  Enter=next · Esc=close`
-    : p.find.q ? 'No matches' : '';
-  }
-  render();
-}
+                          // middle click: open the link under the cursor in a new tab
+                          function middleClick(p, x, y, cols) {
+                            if (mode === 'menu' || mode === 'view' || mode === 'dev') return;
+                            const t = tab();
+                            if (p.visual) {
+                              const px = (x - 0.5) * cell.w / zoom, py = (y - 2.5) * cell.h / zoom;
+                              return chrome.js(t, `(document.elementFromPoint(${px},${py})?.closest('a[href]')||{}).href||''`)
+                              .then(u => { if (/^https?:/.test(u || '')) { newTab(); go(u); } }).catch(() => {});
+                            }
+                            if (y < 3 || y >= (out.rows || 24)) return;
+                            const line = (lines()[p.scroll + y - 4] || '').replace(/[\uE000-\uE003\u{F0000}-\u{FFFFD}]/gu, '');
+                            const col = x - 1 - Math.max(1, Math.floor((cols - p.w) / 2));
+                            const hit = [...line.matchAll(/[\[(](\d+)[\])]/g)].find(m => col <= m.index + m[0].length);
+                            const url = hit && /^https?:/.test(p.links[hit[1] - 1] || '') ? p.links[hit[1] - 1] : null;
+                            if (url) { newTab(); go(url); }
+                          }
 
-function onKey(str, key = {}) {
-  const k = key.name, p = page(), t = tab();
-  if (key.ctrl && k === 'c') return quit();
-  if (mode === 'view') { viewing++; chrome.pause(tab()); mode = 'normal'; out.write('\x1b[2J'); return render(); }
-  if (mode === 'menu') return menuKey(str, key);
-  if (mode === 'insert') return typeKey(str, key);
-  if (mode === 'hint') return hintKey(str, key);
-  if (mode === 'find') return findKey(str, key);
-  if (mode !== 'normal') return editKey(str, key);
-  status = '';
-  if (CFG_URL.test(p.url) && cfgKey(str, key)) return;
-  if (extraKey(str, key)) return;
-  if (/^\d$/.test(str)) { num += str; return render(); }
-  if (str === 'n') { newTabLink = true; return render(); }
-  if (k === 'return' && num && p.web) {
-    const i = num - 1, item = p.items[i], inNew = newTabLink;
-    num = ''; newTabLink = false;
-    if (!item) status = 'No such item';
-    else if (inNew && item.url) { newTab(); return go(item.url); }
-    else if (item.kind === 'media') return view(i);
-    else if (item.kind === 'audio') return sound(i);
-    else if (item.kind === 'input') { mode = 'field'; field = i; secret = item.secret; input = ''; caret = 0; }
-    else return act(i);
-    return render();
-  }
-  if (k === 'return' && num) {
-    const url = p.links[num - 1], inNew = newTabLink;
-    num = ''; newTabLink = false;
-    if (!url) { status = 'No such link'; return render(); }
-    if (inNew) newTab();
-    return go(url);
-  }
-  num = ''; newTabLink = false;
+                          /* ---------------- input ---------------- */
+                          function quit(err) {
+                            try { saveSession(); } catch {}
+                            chrome.kill();
+                            if (process.stdin.isTTY) process.stdin.setRawMode(false);
+                            clearImage();
+                            out.write('\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l');
+                            if (err) console.error(err);
+                            process.exit(err ? 1 : 0);
+                          }
 
-  if (p.url === 'about:home' && (str === 's' || str === '/' || k === 'return')) {
-    mode = 'search'; secret = false; input = ''; caret = 0; p.scroll = 0;
-    return render();
-  }
-  if (str === 'm' && (p.web || p.visual)) return sound();
-  if (key.ctrl && k === 's') {
-    if (p.visual) { status = 'Press v for text view first'; return render(); }
-    mode = 'spotlight'; secret = false; input = ''; caret = 0;
-    clearImage(); out.write('\x1b[2J');   // spotlight opens over a fully wiped screen, like the menu
-    return render();
-  }
-  if (key.ctrl && k === 'f') {
-    if (p.visual) { status = 'Press v for text view first'; return render(); }
-    mode = 'find'; secret = false; input = ''; caret = 0; p.find = null;
-    clearImage(); out.write('\x1b[2J');   // find opens over a fully wiped screen too
-    return render();
-  }
-  if (str === 'g' || str === '/' || (key.ctrl && k === 'l')) {
-    mode = 'url'; secret = false;
-    input = str === '/' || p.url === 'about:home' ? '' : p.url;
-    caret = [...input].length;
-  } else if (str === 't' || (key.ctrl && k === 't')) newTab();
-  else if (str === 'x' || (key.ctrl && k === 'w')) {
-    t.req++;
-    chrome.close(t);
-    closed.push(tabs.splice(cur, 1)[0]);
-    if (closed.length > 24) closed.shift();
-    if (!tabs.length) return quit();
-    cur = Math.min(cur, tabs.length - 1);
-    saveSession();
-  } else if (k === 'tab') { cur = (cur + (key.shift ? tabs.length - 1 : 1)) % tabs.length; wake(tab()); }
-  else if (str === 'b' && t.pos > 0 || str === ']' && t.pos < t.hist.length - 1) {
-    t.req++; t.loading = false; t.pos += str === 'b' ? -1 : 1; img.data = '';
-    if (page().visual) return go(page().url, t, true);
-  }
-  else if (str === 'r') return go(p.url, t, true);
-  else if (str === 'u') return reread();
-  else if (str === 'h') return go('about:home');
-  else if (str === 'q') return quit();
-  else if (str === 'j' || k === 'down') p.scroll++;
-  else if (str === 'k' || k === 'up') p.scroll--;
-  else if (str === ' ' || k === 'pagedown') p.scroll += viewHeight() - 1;
-  else if (k === 'pageup') p.scroll -= viewHeight() - 1;
-  else if (k === 'escape') t.req++, t.loading = false;
-  render();
-}
+                          function editKey(str, key) {
+                            const a = [...input];
+                            if (key.name === 'return') {
+                              const was = mode;
+                              mode = 'normal';
+                              return was === 'field' ? act(field, input) : was === 'cfginput' ? cfgCommit(input) : submit(input);
+                            }
+                            if (key.name === 'escape') { if (mode === 'cfginput') cfgInput = null; mode = 'normal'; }
+                            else if (key.name === 'backspace') { if (caret) a.splice(--caret, 1); }
+                            else if (key.name === 'delete') a.splice(caret, 1);
+                            else if (key.name === 'left') caret = Math.max(0, caret - 1);
+                            else if (key.name === 'right') caret = Math.min(a.length, caret + 1);
+                            else if (key.name === 'home') caret = 0;
+                            else if (key.name === 'end') caret = a.length;
+                            else if (key.ctrl && key.name === 'u') { a.length = 0; caret = 0; }
+                            else if (str && !key.ctrl && !key.meta) {
+                              const add = [...clean(str).replace(/\s/g, ' ')];
+                              a.splice(caret, 0, ...add); caret += add.length;
+                            }
+                            input = a.join('');
+                            if (mode === 'find') {
+                              const p = page();
+                              p.find = findHits(p);
+                              status = p.find.hits.length ? `Hit ${Math.min(p.find.idx + 1, p.find.hits.length)}/${p.find.hits.length}  Enter=next · Esc=close`
+                              : p.find.q ? 'No matches' : '';
+                            }
+                            render();
+                          }
 
-/* ---------------- start ---------------- */
-const VERSION = '1.1.1';
-const argv = process.argv.slice(2);
-const FLAG_RE = /^(--help|-h|--version|-v|--private|-p)$/;
-const flags = argv.filter(a => FLAG_RE.test(a));
-const args = argv.filter(a => !FLAG_RE.test(a));
-if (flags.includes('--help') || flags.includes('-h')) {
-  console.log(`Intaanetto ${VERSION} - a terminal web browser (Node 18+, built-in modules only)
+                          function onKey(str, key = {}) {
+                            const k = key.name, p = page(), t = tab();
+                            if (key.ctrl && k === 'c') return quit();
+                            if (mode === 'view') return viewKey(str, key);
+                            if (mode === 'menu') return menuKey(str, key);
+                            if (mode === 'insert') return typeKey(str, key);
+                            if (mode === 'hint') return hintKey(str, key);
+                            if (mode === 'dev') return devKey(str, key);
+                            if (mode === 'find') return findKey(str, key);
+                            if (mode !== 'normal') return editKey(str, key);
+                            status = '';
+                            if (CFG_URL.test(p.url) && cfgKey(str, key)) return;
+                            if (extraKey(str, key)) return;
+                            if (/^\d$/.test(str)) { num += str; return render(); }
+                            if (str === 'n') { newTabLink = true; return render(); }
+                            if (k === 'return' && num && p.web) {
+                              const i = num - 1, item = p.items[i], inNew = newTabLink;
+                              num = ''; newTabLink = false;
+                              if (!item) status = 'No such item';
+                              else if (inNew && item.url) { newTab(); return go(item.url); }
+                              else if (item.kind === 'media') return view(i);
+                              else if (item.kind === 'audio') return sound(i);
+                              else if (item.kind === 'input') { mode = 'field'; field = i; secret = item.secret; input = ''; caret = 0; }
+                              else return act(i);
+                              return render();
+                            }
+                            if (k === 'return' && num) {
+                              const url = p.links[num - 1], inNew = newTabLink;
+                              num = ''; newTabLink = false;
+                              if (!url) { status = 'No such link'; return render(); }
+                              if (inNew) newTab();
+                              return go(url);
+                            }
+                            num = ''; newTabLink = false;
 
-  Usage: intaanetto [url | search terms | :command] [options]
+                            if (p.url === 'about:home' && (str === 's' || str === '/' || k === 'return')) {
+                              mode = 'search'; secret = false; input = ''; caret = 0; p.scroll = 0;
+                              return render();
+                            }
+                            if (str === 'm' && (p.web || p.visual)) return sound();
+                            if (key.ctrl && k === 's') {
+                              if (p.visual) { status = 'Press v for text view first'; return render(); }
+                              mode = 'spotlight'; secret = false; input = ''; caret = 0;
+                              clearImage(); out.write('\x1b[2J');   // spotlight opens over a fully wiped screen, like the menu
+                              return render();
+                            }
+                            if (key.ctrl && k === 'f') {
+                              if (p.visual) { status = 'Press v for text view first'; return render(); }
+                              mode = 'find'; secret = false; input = ''; caret = 0; p.find = null;
+                              clearImage(); out.write('\x1b[2J');   // find opens over a fully wiped screen too
+                              return render();
+                            }
+                            if (k === 'f12') return openDev();
+                            if (str === 'g' || str === '/' || (key.ctrl && k === 'l')) {
+                              mode = 'url'; secret = false;
+                              input = str === '/' || p.url === 'about:home' ? '' : p.url;
+                              caret = [...input].length;
+                            } else if (str === 't' || (key.ctrl && k === 't')) newTab();
+                            else if (str === 'x' || (key.ctrl && k === 'w')) {
+                              t.req++;
+                              chrome.close(t);
+                              closed.push(tabs.splice(cur, 1)[0]);
+                              if (closed.length > 24) closed.shift();
+                              if (!tabs.length) return quit();
+                              cur = Math.min(cur, tabs.length - 1);
+                              saveSession();
+                            } else if (k === 'tab') { cur = (cur + (key.shift ? tabs.length - 1 : 1)) % tabs.length; wake(tab()); }
+                            else if (str === 'b' && t.pos > 0 || str === ']' && t.pos < t.hist.length - 1) {
+                              t.req++; t.loading = false; t.pos += str === 'b' ? -1 : 1; img.data = '';
+                              if (page().visual) return go(page().url, t, true);
+                            }
+                            else if (str === 'r') return go(p.url, t, true);
+                            else if (str === 'u') return reread();
+                            else if (str === 'h') return go('about:home');
+                            else if (str === 'q') return quit();
+                            else if (str === 'j' || k === 'down') p.scroll++;
+                            else if (str === 'k' || k === 'up') p.scroll--;
+                            else if (str === ' ' || k === 'pagedown') p.scroll += viewHeight() - 1;
+                            else if (k === 'pageup') p.scroll -= viewHeight() - 1;
+                            else if (k === 'escape') t.req++, t.loading = false;
+                            render();
+                          }
 
-  Options:
-  -h, --help      show this help and exit
-  -v, --version   show the version and exit
-  -p, --private   start in a private tab (own cookies, nothing saved)
+                          /* ---------------- start ---------------- */
+                          const VERSION = '1.2.2';
+                          const argv = process.argv.slice(2);
+                          const FLAG_RE = /^(--help|-h|--version|-v|--private|-p)$/;
+                          const flags = argv.filter(a => FLAG_RE.test(a));
+                          const args = argv.filter(a => !FLAG_RE.test(a));
+                          if (flags.includes('--help') || flags.includes('-h')) {
+                            console.log(`Intaanetto ${VERSION} - a terminal web browser (Node 18+, built-in modules only)
 
-  Keys:  g url · t tab · x close · ctrl+f find · ctrl+s spotlight
-  P private tab · T reopen closed tab · a adblock · ? menu · q quit
+                            Usage: intaanetto [url | search terms | :command] [options]
 
-  Commands:  :config  :adblock [on|off [host]]  :clear history|bookmarks|cookies|all`);
-  process.exit(0);
-}
-if (flags.includes('--version') || flags.includes('-v')) { console.log('Intaanetto ' + VERSION); process.exit(0); }
-const privArg = flags.includes('--private') || flags.includes('-p');
-if (!process.stdin.isTTY || !out.isTTY) { console.error('Run Intaanetto in an interactive terminal.'); process.exit(1); }
-if (typeof fetch !== 'function') { console.error('Node.js 18 or newer is required.'); process.exit(1); }
-process.on('uncaughtException', quit);
-process.on('unhandledRejection', quit);
-const keys = new (require('stream').PassThrough)();
-readline.emitKeypressEvents(keys);
-keys.on('keypress', onKey);
-process.stdin.setRawMode(true);
-// bracketed paste: ESC[200~ ... ESC[201~ — strip the markers and the newlines,
-// so pasting a URL never also sends Enter
-let pasteOn = false, pasteAcc = '';
-function deliverPaste(text) {
-  text = String(text).replace(/\r\n?|\n/g, ' ').replace(/ {2,}/g, ' ').trim();
-  if (!text) return;
-  if (TYPE_MODES.has(mode)) {
-    const a = [...input], add = [...text];
-    a.splice(caret, 0, ...add); caret += add.length; input = a.join('');
-    if (mode === 'find') { const p = page(); p.find = findHits(p); status = p.find.hits.length ? `Hit 1/${p.find.hits.length}` : 'No matches'; }
-    render();
-  } else if (mode === 'normal') submit(text);
-}
-function feed(s) {
-  for (;;) {
-    if (pasteOn) {
-      const e = s.indexOf('\x1b[201~');
-      if (e < 0) { pasteAcc = (pasteAcc + s).slice(-65536); return; }
-      pasteAcc += s.slice(0, e); s = s.slice(e + 6);
-      pasteOn = false; deliverPaste(pasteAcc); pasteAcc = '';
-      continue;
-    }
-    const b = s.indexOf('\x1b[200~');
-    if (b < 0) break;
-    if (b) keys.write(s.slice(0, b));
-    s = s.slice(b + 6);
-    pasteOn = true;
-  }
-  if (s) keys.write(s);
-}
-process.stdin.on('data', chunk => {
-  const s = chunk.toString()
-  .replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (_, b, x, y, k) => { if (k === 'M') mouse(+b, +x, +y); return ''; })
-  .replace(/\x1b\[([46]);(\d+);(\d+)t/g, (_, type, h, w) => {
-    if (+h && +w) cell = type === '6' ? { w: +w, h: +h } : { w: Math.floor(w / out.columns), h: Math.floor(h / out.rows) };
-    return '';
-  });
-  feed(s);
-});
-out.on('resize', () => { clearImage(); out.write('\x1b[2J\x1b[14t\x1b[16t'); render();
-  clearTimeout(resizing); resizing = setTimeout(() => { if (page().web) reread(); }, 500); });
-let resizing;
-setInterval(tick, 130);
-// wipe images a previous session may have left on screen, enter the alt screen
-// and wipe again (some terminals keep kitty image placements across the switch)
-out.write('\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1049h\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[14t\x1b[16t');
-process.on('exit', chrome.kill);
-// download progress from Chromium
-let dlName = '', dlLast = 0;
-chrome.downloadHook((st, name, got, total) => {
-  if (st === 'begin') dlName = name || 'download';
-  const kb = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' kB';
-  status = st === 'completed' ? `Saved ${dlName} to ~/Downloads`
-  : st === 'canceled' ? 'Download canceled'
-  : st === 'begin' ? `Downloading ${dlName}...`
-  : `Downloading ${dlName}  ${kb(got)}${total ? ' / ' + kb(total) : ''}`;
-  if (Date.now() - dlLast > 250) { dlLast = Date.now(); render(); }
-});
-const restored = restoreSession();
-if (privArg || !restored) newTab(privArg);
-render();
-wake(tab());
-if (args.length) submit(args.join(' '));
+                            Options:
+                            -h, --help      show this help and exit
+                            -v, --version   show the version and exit
+                            -p, --private   start in a private tab (own cookies, nothing saved)
+
+                            Engine: Firefox (WebDriver BiDi). If Firefox is missing, any Chromium
+                            build is used as a fallback. Set FIREFOX=/path/to/firefox to override.
+
+                            Keys:  g url · t tab · x close · ctrl+f find · ctrl+s spotlight · f12 devtools
+                            P private tab · T reopen closed tab · a adblock · ? menu · q quit
+
+                            Commands:  :config  :adblock [on|off [host]]  :clear history|bookmarks|cookies|all`);
+                            process.exit(0);
+                          }
+                          if (flags.includes('--version') || flags.includes('-v')) { console.log('Intaanetto ' + VERSION); process.exit(0); }
+                          const privArg = flags.includes('--private') || flags.includes('-p');
+                          if (!process.stdin.isTTY || !out.isTTY) { console.error('Run Intaanetto in an interactive terminal.'); process.exit(1); }
+                          if (typeof fetch !== 'function') { console.error('Node.js 18 or newer is required.'); process.exit(1); }
+                          process.on('uncaughtException', quit);
+                          process.on('unhandledRejection', quit);
+                          const keys = new (require('stream').PassThrough)();
+                          readline.emitKeypressEvents(keys);
+                          keys.on('keypress', onKey);
+                          process.stdin.setRawMode(true);
+                          // bracketed paste: ESC[200~ ... ESC[201~ — strip the markers and the newlines,
+                          // so pasting a URL never also sends Enter
+                          let pasteOn = false, pasteAcc = '';
+                          function deliverPaste(text) {
+                            text = String(text).replace(/\r\n?|\n/g, ' ').replace(/ {2,}/g, ' ').trim();
+                            if (!text) return;
+                            if (TYPE_MODES.has(mode)) {
+                              const a = [...input], add = [...text];
+                              a.splice(caret, 0, ...add); caret += add.length; input = a.join('');
+                              if (mode === 'find') { const p = page(); p.find = findHits(p); status = p.find.hits.length ? `Hit 1/${p.find.hits.length}` : 'No matches'; }
+                              render();
+                            } else if (mode === 'dev' && dt && dt.tab === 'console') {
+                              const a = [...dt.input], add = [...text];
+                              a.splice(dt.caret2, 0, ...add); dt.caret2 += add.length; dt.input = a.join('');
+                              render();
+                            } else if (mode === 'normal') submit(text);
+                          }
+                          function feed(s) {
+                            for (;;) {
+                              if (pasteOn) {
+                                const e = s.indexOf('\x1b[201~');
+                                if (e < 0) { pasteAcc = (pasteAcc + s).slice(-65536); return; }
+                                pasteAcc += s.slice(0, e); s = s.slice(e + 6);
+                                pasteOn = false; deliverPaste(pasteAcc); pasteAcc = '';
+                                continue;
+                              }
+                              const b = s.indexOf('\x1b[200~');
+                              if (b < 0) break;
+                              if (b) keys.write(s.slice(0, b));
+                              s = s.slice(b + 6);
+                              pasteOn = true;
+                            }
+                            if (s) keys.write(s);
+                          }
+                          process.stdin.on('data', chunk => {
+                            const s = chunk.toString()
+                            .replace(/\x1b\[<(\d+);(\d+);(\d+)([Mm])/g, (_, b, x, y, k) => { if (k === 'M') mouse(+b, +x, +y); return ''; })
+                            .replace(/\x1b\[([46]);(\d+);(\d+)t/g, (_, type, h, w) => {
+                              if (+h && +w) cell = type === '6' ? { w: +w, h: +h } : { w: Math.floor(w / out.columns), h: Math.floor(h / out.rows) };
+                              return '';
+                            });
+                            feed(s);
+                          });
+                          out.on('resize', () => { clearImage(); out.write('\x1b[2J\x1b[14t\x1b[16t'); render();
+                            clearTimeout(resizing); resizing = setTimeout(() => { if (page().web) reread(); }, 500); });
+                          let resizing;
+                          setInterval(tick, 130);
+                          // wipe images a previous session may have left on screen, enter the alt screen
+                          // and wipe again (some terminals keep kitty image placements across the switch)
+                          out.write('\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1049h\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[14t\x1b[16t');
+                          process.on('exit', chrome.kill);
+                          // download progress from Chromium
+                          let dlName = '', dlLast = 0;
+                          chrome.downloadHook((st, name, got, total) => {
+                            if (st === 'begin') dlName = name || 'download';
+                            const kb = n => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' kB';
+                            status = st === 'completed' ? `Saved ${dlName} to ~/Downloads`
+                            : st === 'canceled' ? 'Download canceled'
+                            : st === 'begin' ? `Downloading ${dlName}...`
+                            : `Downloading ${dlName}  ${kb(got)}${total ? ' / ' + kb(total) : ''}`;
+                            if (Date.now() - dlLast > 250) { dlLast = Date.now(); render(); }
+                          });
+                          const restored = restoreSession();
+                          if (privArg || !restored) newTab(privArg);
+                          render();
+                          wake(tab());
+                          if (args.length) submit(args.join(' '));
